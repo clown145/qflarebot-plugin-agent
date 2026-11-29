@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createTestDb } from './store/sqlite-test-db.js'
 import { trackRecovery } from './store/recovery.js'
-import type { PluginDB } from '@qqbot/sdk'
+import type { DBStatement, PluginDB } from '@qqbot/sdk'
 
 const cleanup: Array<() => void> = []
 afterEach(() => { cleanup.splice(0).forEach(fn => fn()); vi.restoreAllMocks() })
@@ -81,6 +81,7 @@ function mockCtx(
   cleanup.push(() => store.close())
   const calls = {
     kvGet: 0,
+    legacyKvGet: 0,
     kvPut: 0,
     dbAll: 0,
     scheduleQueries: 0,
@@ -112,7 +113,9 @@ function mockCtx(
       },
       async getJSON(key: string) {
         calls.kvGet += 1
-        return key === 'conversations' ? (options.conversations ?? []) : null
+        if (key !== 'conversations') return null
+        calls.legacyKvGet += 1
+        return options.conversations ?? null
       },
       async put() {
         calls.kvPut += 1
@@ -134,8 +137,12 @@ function mockCtx(
         if (sql.includes('{recovery}')) return store.db.run(sql, ...params)
         return { changes: 1 }
       },
-      async first() {
-        return null
+      async first(sql: string, ...params: unknown[]) {
+        return store.db.first(sql, ...params)
+      },
+      async batch(statements: readonly DBStatement[]) {
+        calls.dbRun.push(...statements.map(statement => statement.sql))
+        return store.db.batch(statements)
       },
     },
     durable: {
@@ -241,23 +248,36 @@ describe('cron 空闲时不浪费额度', () => {
     expect(calls.durableGet).toBe(0)
   })
 
-  it('升级时迁移旧会话，清理完成后不反复唤醒空闲 DO', async () => {
+  it('24 小时内只迁移一次，空闲会话清理后即使重启也不再回填', async () => {
     const handler = await freshCronHandler()
     const { ctx, calls } = mockCtx({
-      enableSchedule: false,
-      conversations: ['group:g1', 'c2c:u1'],
+      conversations: Array.from({ length: 20 }, (_, index) => `group:${index}`),
     })
+    let now = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
 
-    // 第一轮：节流从 0 开始，会做清理轮 → 两个会话各一次 sweep
-    await handler({ ctx, job: 'tick', scheduledAt: Date.now() })
-    expect(calls.sweep).toBe(2)
+    for (let minute = 0; minute < 24 * 60; minute += 1) {
+      await handler({ ctx, job: 'tick', scheduledAt: now })
+      now += 60_000
+    }
 
-    // 紧接着的第二轮：节流未到期，不碰 DO
-    await handler({ ctx, job: 'tick', scheduledAt: Date.now() })
-    expect(calls.sweep).toBe(2)
+    const afterRestart = await freshCronHandler()
+    await afterRestart({ ctx, job: 'tick', scheduledAt: now })
+    expect(calls.legacyKvGet).toBe(1)
+    expect(calls.sweep).toBe(40)
+    expect(calls.dbRun.filter(sql => sql.includes('INTO {recovery}'))).toHaveLength(20)
+    expect(calls.dbRun.filter(sql => sql.startsWith('UPDATE {recovery}'))).toHaveLength(60)
+    expect(calls.dbRun.filter(sql => sql.startsWith('DELETE FROM {recovery}'))).toHaveLength(20)
+    expect(await ctx.db.all('SELECT conversation FROM {recovery}')).toEqual([])
+
+    // 同一个会话有新消息后，正常入队路径仍可重新登记并唤醒它。
+    await trackRecovery(ctx.db as unknown as PluginDB, 'group:0')
+    now += 60_000
+    await afterRestart({ ctx, job: 'tick', scheduledAt: now })
+    expect(calls.sweep).toBe(41)
   })
 
-  it('清理轮会认领滞留的 run 并继续执行（执行者被掐断后的恢复路径）', async () => {
+  it('迁移会认领滞留的 run 并继续执行（执行者被掐断后的恢复路径）', async () => {
     const handler = await freshCronHandler()
     const stalledMessage = {
       conversation: 'group:g1',

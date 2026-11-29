@@ -24,6 +24,11 @@ export const SCHEMA_STATEMENTS = [
      due_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS {recovery_due} ON {recovery}(due_at)`,
+
+  // 数据迁移的完成状态与迁入的记录一起提交。
+  `CREATE TABLE IF NOT EXISTS {migrations} (
+     id TEXT PRIMARY KEY
+   ) WITHOUT ROWID`,
   // 动态定时任务：模型通过 schedule.create 工具建的提醒
   `CREATE TABLE IF NOT EXISTS {schedules} (
      id TEXT PRIMARY KEY,

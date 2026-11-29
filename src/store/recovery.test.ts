@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createTestDb } from './sqlite-test-db.js'
-import { dueRecovery, finishRecovery, trackRecovery } from './recovery.js'
+import { dueRecovery, finishRecovery, migrateLegacyRecovery, trackRecovery } from './recovery.js'
 
 const cleanup: Array<() => void> = []
 afterEach(() => { cleanup.splice(0).forEach(fn => fn()); vi.restoreAllMocks() })
@@ -33,8 +33,39 @@ describe('持久恢复索引', () => {
     const [fresh] = await dueRecovery(db, Date.now())
     await finishRecovery(db, old!, null)
     await finishRecovery(db, old!, Date.now() + 600_000)
-    await trackRecovery(db, 'group:g', true)
+    await migrateLegacyRecovery(db, async () => ['group:g'])
     expect(await dueRecovery(db, Date.now())).toEqual([fresh])
+  })
+
+  it('晚到的并发迁移不会重新插入已经清掉的会话', async () => {
+    const { db, advance } = setup()
+    const readStarted = Promise.withResolvers<void>()
+    const delayedRead = Promise.withResolvers<string[]>()
+    const readConversations = async () => ['group:g']
+
+    const pending = migrateLegacyRecovery(db, () => {
+      readStarted.resolve()
+      return delayedRead.promise
+    })
+    await readStarted.promise
+    await migrateLegacyRecovery(db, readConversations)
+    const [entry] = await dueRecovery(db, Date.now())
+    advance(120_000)
+    await finishRecovery(db, entry!, null)
+
+    delayedRead.resolve(await readConversations())
+    await pending
+    expect(await dueRecovery(db, Date.now())).toEqual([])
+  })
+
+  it('回填中途失败会回滚整批，之后可以重新迁移', async () => {
+    const { db } = setup()
+    const invalid = ['group:g1', null] as unknown as string[]
+    await expect(migrateLegacyRecovery(db, async () => invalid)).rejects.toThrow(/NOT NULL/)
+    expect(await dueRecovery(db, Date.now())).toEqual([])
+
+    await migrateLegacyRecovery(db, async () => ['group:g1', 'group:g2'])
+    expect((await dueRecovery(db, Date.now())).map(row => row.conversation)).toEqual(['group:g1', 'group:g2'])
   })
 
   it('登记后尚未入队时的空扫描保留恢复入口，宽限期后清掉真正空闲的会话', async () => {

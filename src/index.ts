@@ -49,7 +49,7 @@ import {
   listSchedules,
   pruneToolAudit,
 } from './store/d1.js'
-import { trackRecovery, dueRecovery, finishRecovery } from './store/recovery.js'
+import { trackRecovery, dueRecovery, finishRecovery, migrateLegacyRecovery } from './store/recovery.js'
 import { createPageRoutes } from './routes.js'
 import {
   listAllFragments,
@@ -522,7 +522,7 @@ export default definePlugin<AgentConfig>({
   },
 
   cron: {
-    /** 每分钟处理到期定时任务与恢复索引；审计清理和旧版会话迁移每十分钟执行。 */
+    /** 每分钟处理到期定时任务与恢复索引，定期清理审计并检查一次性迁移。 */
     tick: {
       cron: '* * * * *',
       async handler({ ctx }) {
@@ -539,13 +539,14 @@ export default definePlugin<AgentConfig>({
         // 节流决策只做一次，然后**显式传下去**：
         // 以前是先置 `pruneThrottle.at = now` 再让 maybePruneAudit 自己重判 `shouldPrune`，
         // 于是第二次判断永远为假，审计清理一次都没跑过（{tool_audit} 无限增长）。
-        if (shouldPrune(ctx, now)) {
+        if (shouldPrune(now)) {
           pruneThrottle.at = now
-          await maybePruneAudit(ctx, now, cfg)
-          // 升级兼容：旧版本只有 KV 最近会话列表，新请求直接使用持久恢复索引。
-          for (const conversation of (await ctx.kv.getJSON<string[]>('conversations')) ?? []) {
-            await trackRecovery(ctx.db, conversation, true)
+          try {
+            await migrateLegacyRecovery(ctx.db, () => ctx.kv.getJSON<string[]>('conversations'))
+          } catch (error) {
+            ctx.logger.warn('迁移旧版会话恢复索引失败', { error: String(error) })
           }
+          await maybePruneAudit(ctx, now, cfg)
         }
         await serviceConversationObjects(ctx, startedAt)
       },
@@ -912,17 +913,12 @@ async function serviceConversationObjects(
   }
 }
 
-/**
- * 这次 cron 要不要清理审计并迁移旧版本的 KV 会话。
- *
- * 清理是 DELETE 类操作、恢复要唤醒 DO，都不必每分钟做。
- * 用进程内时间戳节流到 10 分钟一次。
- */
-function shouldPrune(ctx: PluginContext<AgentConfig>, now = Date.now()): boolean {
+/** 审计清理和迁移检查使用相同的节流间隔。 */
+function shouldPrune(now: number): boolean {
   return now - pruneThrottle.at > PRUNE_INTERVAL_MS
 }
 
-/** 进程内节流状态。isolate 被回收后重置，最多多做一次清理，无害 */
+/** 进程内节流状态，isolate 重建后重置。 */
 const pruneThrottle = { at: 0 }
 
 /**

@@ -54,7 +54,7 @@ describe('依赖缺失时的降级', () => {
     const ctx = {
       logger: { debug() {}, info() {}, warn() {}, error() {} },
       kv: { getJSON: async () => ['group:g1'], get: async () => null, put: async () => {} },
-      db: { run: async () => ({ changes: 0 }), all: async () => [] },
+      db: { run: async () => ({ changes: 0 }), all: async () => [], first: async () => null, batch: async () => [] },
       config: { ...plugin.defaultConfig, enable_schedule: true },
       service: () => {
         throw new Error('服务 llm 不可用：提供者被停用')
