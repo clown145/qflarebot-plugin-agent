@@ -341,7 +341,17 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
     if (state.steps >= maxModelSteps) {
       throw new LoopLimitError(`一次对话最多推理 ${maxModelSteps} 步，已经用完。可以让我少做几步，或者把任务拆开。`)
     }
-    llmTimeoutFor()
+    try {
+      llmTimeoutFor()
+    } catch (error) {
+      // 尚未发起第 1 步就让出预算时，仍需落盘首份检查点（保留 historyInput、messages 与工具修订绑定），
+      // 让接续时跳过重复装配，同时 /stop 能识别并取消该挂起任务。
+      if (error instanceof LoopYieldError && dirty) {
+        await persist()
+        dirty = false
+      }
+      throw error
+    }
     await options.onStep?.(state.steps + 1)
     await throwIfCancelled(options)
     const compaction = options.compaction

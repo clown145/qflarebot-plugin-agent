@@ -97,7 +97,7 @@ describe('引用文字和图片通过真实框架进入模型与历史', () => {
     await upsertSkill(h.ctx.db, { id: 'secret', content: '---\nname: Secret\ndescription: 测试技能\n---\n只在激活时出现的技能正文' })
     await send(h, { ...quoted('/skill secret 不该激活'), content: '/解释原文' })
     const request = h.chat.mock.calls[0]![0]
-    expect(request.messages.filter(m => m.role === 'system').some(m => JSON.stringify(m).includes('只在激活时出现的技能正文'))).toBe(false)
+    expect(JSON.stringify(request.messages)).not.toContain('只在激活时出现的技能正文')
     expect(JSON.stringify(request.messages.find(m => m.role === 'user'))).toContain('/skill secret 不该激活')
   })
 
@@ -108,13 +108,19 @@ describe('引用文字和图片通过真实框架进入模型与历史', () => {
     await upsertSkill(h.ctx.db, { id: 'writer', content: '---\nname: Writer\ndescription: 写作\n---\n当前写作技能正文' })
     await send(h, { ...quoted('需要改写的文章'), content: '/skill writer 改短一点' })
     const first = h.chat.mock.calls[0]![0]
-    expect(JSON.stringify(first.messages.filter(m => m.role === 'system'))).toContain('当前写作技能正文')
+    // 激活技能正文注入在当轮 user 消息里，保持 system 静态前缀可缓存
+    expect(JSON.stringify(first.messages.filter(m => m.role === 'system'))).not.toContain('当前写作技能正文')
     const user = first.messages.find(m => m.role === 'user')!
+    expect(JSON.stringify(user)).toContain('当前写作技能正文')
     expect(JSON.stringify(user)).toContain('改短一点')
     expect(JSON.stringify(user)).toContain('需要改写的文章')
     expect(JSON.stringify(user)).not.toContain('/skill writer')
     await send(h, { id: 'm2', content: '/继续' })
-    expect(h.chat.mock.calls[1]![0].messages.find(m => m.role === 'user')!.content).toEqual(user.content)
+    const replayed = h.chat.mock.calls[1]![0].messages.find(m => m.role === 'user')!
+    expect(JSON.stringify(replayed)).toContain('改短一点')
+    expect(JSON.stringify(replayed)).toContain('需要改写的文章')
+    expect(JSON.stringify(replayed)).not.toContain('/skill writer')
+    expect(JSON.stringify(replayed)).not.toContain('当前写作技能正文')
   })
 
   it('引用原文同样经过已有关键词过滤，命中时不下载也不调用模型', async () => {

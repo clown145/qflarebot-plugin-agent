@@ -267,4 +267,20 @@ describe('中断点恢复语义', () => {
     await expect(run()).rejects.toThrow('timeout')
     expect(chat).toHaveBeenCalledTimes(2)
   })
+
+  it('第 1 步前就耗尽预算时仍保存首份检查点，避免丢失已装配上下文与挂起状态', async () => {
+    const { base } = options('none')
+    let saved: LoopCheckpoint | undefined
+    let writes = 0
+    await expect(runAgentLoop({
+      ...base,
+      deadline: Date.now() - 1,
+      onCheckpoint: async state => {
+        writes += 1
+        saved = structuredClone(state)
+      },
+    })).rejects.toBeInstanceOf(LoopYieldError)
+    expect(writes).toBe(1)
+    expect(saved?.messages.length).toBeGreaterThan(0)
+  })
 })
