@@ -155,7 +155,12 @@ describe('引用文字和图片通过真实框架进入模型与历史', () => {
     })
     expect(h.network).toHaveBeenCalledTimes(4)
     expect(JSON.stringify(h.chat.mock.calls[0]![0].messages)).toContain('图片超过 4 张')
-    expect((await h.agent.history(20))[0]!.attachments).toHaveLength(4)
+    const saved = (await h.agent.history(20))[0]!.attachments ?? []
+    expect(saved).toHaveLength(5)
+    expect(saved.filter((a) => !a.visionSkipped)).toHaveLength(4)
+    expect(saved.filter((a) => a.visionSkipped)).toMatchObject([
+      { source: 'quote', url: imageUrl, visionSkipped: true },
+    ])
   })
 
   it('下载失败时说明未读到图片，文字仍可处理', async () => {
