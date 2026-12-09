@@ -48,6 +48,7 @@ export async function evaluateToolPermission(
  */
 function requiresConfirmation(tool: ToolDefinition, context: ToolExecutionContext): boolean {
   if (context.allowDangerous) return false
+  if (context.allowedDangerousTools?.includes(tool.name)) return false
 
   return (
     tool.permission.level >= 5 ||

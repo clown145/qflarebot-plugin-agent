@@ -80,4 +80,46 @@ describe('web.fetch_page', () => {
     expect(result.status).toBe('failed')
     expect(result.error?.code).toBeTruthy()
   })
+
+  it('支持取消信号、畸形 Location 兜底，并在非 2xx / 图片响应时释放响应体', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new DOMException('aborted', 'AbortError')
+      }),
+    )
+    const cancelled = await createWebTool().execute({ ...context({ url: 'https://example.com/' }), signal: controller.signal })
+    expect(cancelled.status).toBe('cancelled')
+
+    const cancelRedirect = vi.fn(async () => {})
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        status: 302,
+        ok: false,
+        headers: new Headers({ location: 'http://[::invalid' }),
+        body: { cancel: cancelRedirect },
+      })),
+    )
+    const badLoc = await createWebTool().execute(context({ url: 'https://example.com/' }))
+    expect(badLoc.status).toBe('failed')
+    expect(badLoc.error?.code).toBe('bad_response')
+    expect(cancelRedirect).toHaveBeenCalledTimes(1)
+
+    const cancelImage = vi.fn(async () => {})
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        status: 200,
+        ok: true,
+        headers: new Headers({ 'content-type': 'image/png' }),
+        body: { cancel: cancelImage },
+      })),
+    )
+    const img = await createWebTool().execute(context({ url: 'https://example.com/a.png' }))
+    expect(img.status).toBe('success')
+    expect(cancelImage).toHaveBeenCalledTimes(1)
+  })
 })

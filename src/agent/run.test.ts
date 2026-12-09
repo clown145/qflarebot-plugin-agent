@@ -415,4 +415,166 @@ describe('executeRun', () => {
     )
     expect(outcome.ok).toBe(true)
   })
+
+  it('出站内容安全拦截时，写入历史的是拦截提示而不是原始敏感回复', async () => {
+    const release = vi.fn<(runId: string, result: ReleaseArg) => Promise<{ acquired: boolean }>>(async () => ({ acquired: false }))
+    const reply = replySpy()
+    await executeRun(
+      {
+        ctx: context({ content_filter_keywords: '绝密口令' }),
+        logger,
+        config: { ...defaultConfig, content_filter_keywords: '绝密口令' },
+        retryDelayMs: 0,
+        llm: fakeLLM('这是绝密口令12345'),
+        agent: fakeStub({ release }),
+        reply,
+      },
+      'run-1',
+      message(),
+    )
+    expect(reply.calls[0]).not.toContain('绝密口令')
+    const assistant = release.mock.calls[0]?.[1].history?.find((h) => h.role === 'assistant')
+    expect(assistant?.content).not.toContain('绝密口令')
+  })
+
+  it('出站内容安全拦截后在 delivery.text=true 检查点恢复，仍不把未过滤原文写入历史', async () => {
+    const release = vi.fn<(runId: string, result: ReleaseArg) => Promise<{ acquired: boolean }>>(async () => ({ acquired: false }))
+    const reply = replySpy()
+    const resumedCheckpoint = {
+      version: 1 as const,
+      model: 'chat',
+      messages: [],
+      steps: 1,
+      usedToolCalls: 0,
+      repliedByTool: false,
+      usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0 },
+      compactedRounds: 0,
+      droppedForSummary: [],
+      contextTokens: 10,
+      toolTraces: [],
+      outbound: [],
+      pending: [],
+      delivery: { media: 0, text: true },
+      result: {
+        reply: '这是绝密口令12345',
+        repliedByTool: false,
+        steps: 1,
+        toolCalls: 0,
+        usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0 },
+        compactedRounds: 0,
+        droppedForSummary: [],
+        contextTokens: 10,
+        toolTraces: [],
+        outbound: [],
+      },
+    }
+    await executeRun(
+      {
+        ctx: context({ content_filter_keywords: '绝密口令' }),
+        logger,
+        config: { ...defaultConfig, content_filter_keywords: '绝密口令' },
+        retryDelayMs: 0,
+        llm: fakeLLM('不会被调用'),
+        agent: fakeStub({ release, checkpoint: async () => resumedCheckpoint }),
+        reply,
+      },
+      'run-1',
+      message(),
+    )
+    expect(reply.calls).toEqual([])
+    const assistant = release.mock.calls[0]?.[1].history?.find((h) => h.role === 'assistant')
+    expect(assistant?.content).not.toContain('绝密口令')
+  })
+
+  it('repliedByTool 为真时不把未发出的文本写入历史，同时保留工具调用轨迹', async () => {
+    let call = 0
+    const llm = {
+      ...fakeLLM(),
+      chat: async () => {
+        call += 1
+        if (call === 1) {
+          return {
+            text: '',
+            tool_calls: [{ id: 'c1', name: 'web.fetch_page', arguments: JSON.stringify({ url: 'https://example.com/pic.png' }) }],
+            alias: 'chat',
+            provider: 'fake',
+            model: 'fake',
+            latency_ms: 1,
+          }
+        }
+        return { text: '未发给用户的多余文字', alias: 'chat', provider: 'fake', model: 'fake', latency_ms: 1 }
+      },
+    } as LLMService
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('', { status: 200, headers: { 'content-type': 'image/png' } })),
+    )
+    try {
+      const release = vi.fn<(runId: string, result: ReleaseArg) => Promise<{ acquired: boolean }>>(async () => ({ acquired: false }))
+      const reply = replySpy()
+      reply.media = vi.fn(async () => true)
+      await executeRun(
+        {
+          ctx: context({ enable_vfs: false }),
+          logger,
+          config: { ...defaultConfig, enable_vfs: false },
+          retryDelayMs: 0,
+          llm,
+          agent: fakeStub({ release }),
+          reply,
+        },
+        'run-1',
+        message(),
+      )
+      expect(reply.calls).toEqual([])
+      const assistant = release.mock.calls[0]?.[1].history?.find((h) => h.role === 'assistant')
+      expect(assistant?.content).not.toContain('未发给用户的多余文字')
+      expect(assistant?.toolCallsJson).toContain('web.fetch_page')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('失败的 run 也会把已消耗的 token 与 cached_tokens 记进 daily_stats', async () => {
+    const dbRuns: Array<{ sql: string; params: unknown[] }> = []
+    let step = 0
+    const llm = {
+      ...fakeLLM(),
+      chat: async () => {
+        step += 1
+        if (step === 1) {
+          return {
+            text: '',
+            tool_calls: [{ id: 'c1', name: 'time.now', arguments: '{}' }],
+            alias: 'chat',
+            provider: 'fake',
+            model: 'fake',
+            latency_ms: 1,
+            usage: { input_tokens: 500, cached_tokens: 400, output_tokens: 30 },
+          }
+        }
+        const err = new Error('401') as Error & { code: string }
+        err.code = 'auth'
+        throw err
+      },
+    } as LLMService
+    const ctx = {
+      ...context(),
+      db: {
+        run: async (sql: string, ...params: unknown[]) => {
+          dbRuns.push({ sql, params })
+          return { changes: 1 }
+        },
+        first: async () => null,
+        all: async () => [],
+      },
+    } as unknown as PluginContext<AgentConfig>
+    await executeRun(
+      { ctx, logger, config: defaultConfig, retryDelayMs: 0, llm, agent: fakeStub(), reply: replySpy() },
+      'run-1',
+      message(),
+    )
+    const statsCall = dbRuns.find((c) => c.sql.includes('{daily_stats}'))
+    expect(statsCall?.params.slice(1)).toEqual([1, 1, 1, 500, 400, 30])
+  })
 })

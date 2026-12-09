@@ -50,6 +50,21 @@ function createLegacyDb(): ReturnType<typeof createTestDb> {
       ),
     ),
   )
+  t.raw.exec(
+    flattenForExec(
+      scopeSql(
+        `CREATE TABLE IF NOT EXISTS {daily_stats} (
+           day TEXT PRIMARY KEY,
+           runs INTEGER NOT NULL DEFAULT 0,
+           failed INTEGER NOT NULL DEFAULT 0,
+           tool_calls INTEGER NOT NULL DEFAULT 0,
+           input_tokens INTEGER NOT NULL DEFAULT 0,
+           output_tokens INTEGER NOT NULL DEFAULT 0
+         ) WITHOUT ROWID`,
+        t.prefix,
+      ),
+    ),
+  )
   return t
 }
 
@@ -191,7 +206,11 @@ describe('ensureColumnMigrations（真实 SQLite）', () => {
     const first = await ensureColumnMigrations(t.db, recordingLogger())
     const second = await ensureColumnMigrations(t.db, recordingLogger())
 
-    expect(first.added).toEqual(['tool_settings.config_json', 'tool_settings.enabled_json'])
+    expect(first.added).toEqual([
+      'tool_settings.config_json',
+      'tool_settings.enabled_json',
+      'daily_stats.cached_tokens',
+    ])
     expect(second.added).toEqual([])
     expect(second.present).toContain('tool_settings.config_json')
     expect(columnsOf(t, 'tool_settings').filter((name) => name === 'config_json')).toHaveLength(1)

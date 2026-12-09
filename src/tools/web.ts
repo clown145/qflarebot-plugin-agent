@@ -16,6 +16,8 @@ const MAX_PAGE_BYTES = 2 * 1024 * 1024
 const MAX_CHARS = 20_000
 /** 重定向跳数上限，与 http.request 一致 */
 const MAX_REDIRECTS = 3
+/** 略短于 definition.timeoutMs（20s），让底层 fetch 在超时或 /stop 时主动断开连接 */
+const FETCH_TIMEOUT_MS = 18_000
 
 export function createWebTool(): RegisteredTool {
   return {
@@ -61,15 +63,32 @@ export function createWebTool(): RegisteredTool {
               accept: 'text/html,application/xhtml+xml,text/plain',
             },
             redirect: 'manual',
+            signal: fetchSignal(context.signal, FETCH_TIMEOUT_MS),
           })
         } catch (error) {
-          return fail('network', error instanceof Error ? error.message : String(error))
+          if (context.signal?.aborted) {
+            return {
+              status: 'cancelled',
+              error: { code: 'cancelled', message: '请求已取消', retryable: false },
+            }
+          }
+          const timedOut = error instanceof Error && error.name === 'TimeoutError'
+          return fail(
+            timedOut ? 'timeout' : 'network',
+            error instanceof Error ? error.message : String(error),
+          )
         }
 
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get('location')
+          // Workers 下未消费/未取消的响应体会占住并发子请求连接
+          await response.body?.cancel().catch(() => {})
           if (!location) return fail('bad_response', '重定向没有 Location 头')
-          url = new URL(location, url).toString()
+          try {
+            url = new URL(location, url).toString()
+          } catch {
+            return fail('bad_response', '重定向 Location 地址无效')
+          }
           continue
         }
         break
@@ -79,7 +98,10 @@ export function createWebTool(): RegisteredTool {
       if (response.status >= 300 && response.status < 400) {
         return fail('too_many_redirects', `重定向超过 ${MAX_REDIRECTS} 次`)
       }
-      if (!response.ok) return fail('http_error', `HTTP ${response.status}`)
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
+        return fail('http_error', `HTTP ${response.status}`)
+      }
 
       const contentType = response.headers.get('content-type') ?? ''
 
@@ -87,6 +109,7 @@ export function createWebTool(): RegisteredTool {
       // 而是把它作为媒体带出去，由回复通道直接发给用户。
       // 之前这里会把 PNG 的原始字节塞进 text，既浪费 token 又毫无意义。
       if (IMG_CONTENT_TYPES.some((type) => contentType.includes(type))) {
+        await response.body?.cancel().catch(() => {})
         return {
           status: 'success',
           output: { url, contentType, kind: 'image' },
@@ -148,6 +171,15 @@ async function readCapped(response: Response, max: number): Promise<string> {
   return new TextDecoder().decode(merged)
 }
 
+function fetchSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (!signal) return timeout
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal
+}
+
 function fail(code: string, message: string): ToolResult {
-  return { status: 'failed', error: { code, message, retryable: code === 'network' } }
+  return {
+    status: 'failed',
+    error: { code, message, retryable: code === 'network' || code === 'timeout' },
+  }
 }

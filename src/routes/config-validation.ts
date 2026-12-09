@@ -30,6 +30,9 @@ export function validateConfigField(
     'enable_audit',
     'show_typing',
     'friend_needs_wake_prefix',
+    'isolate_sessions',
+    'expose_sender_id',
+    'expose_datetime',
   ]
   const STRINGS = [
     'model',
@@ -37,12 +40,12 @@ export function validateConfigField(
     'default_persona',
     'wake_prefix',
     'timezone',
-    'search_api_key',
     'content_filter_keywords',
   ]
   /** 枚举字段：只能取这几值 */
   const ENUMS: Record<string, readonly string[]> = {
     context_compression: ['off', 'truncate', 'summary'],
+    reply_mention: ['off', 'group', 'always'],
   }
 
   if (!(key in config) && !['personas'].includes(key)) return `未知配置项：${key}`
@@ -113,5 +116,5 @@ export function validateConfigField(
     return null
   }
 
-  return null
+  return `不支持的配置项：${key}`
 }

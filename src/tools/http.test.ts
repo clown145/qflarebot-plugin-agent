@@ -109,6 +109,45 @@ describe('http.request 的 SSRF 防护', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('透传取消信号、取消重定向响应体，并兜底畸形 Location 头', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    let seenSignal: AbortSignal | undefined
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        seenSignal = init?.signal ?? undefined
+        throw new DOMException('aborted', 'AbortError')
+      }),
+    )
+    try {
+      const aborted = await http.execute(context({ url: 'https://example.com/' }, { signal: controller.signal }))
+      expect(seenSignal?.aborted).toBe(true)
+      expect(aborted.status).toBe('cancelled')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+
+    const cancelSpy = vi.fn(async () => {})
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        status: 302,
+        ok: false,
+        headers: new Headers({ location: 'http://[::invalid' }),
+        body: { cancel: cancelSpy },
+      })),
+    )
+    try {
+      const badLoc = await http.execute(context({ url: 'https://example.com/' }))
+      expect(badLoc.status).toBe('failed')
+      expect(badLoc.error?.code).toBe('bad_response')
+      expect(cancelSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 })
 
 describe('web.fetch_page', () => {
@@ -391,6 +430,20 @@ describe('http.request binary 模式', () => {
       const result = await http.execute(context({ url: 'https://example.com/text' }))
       expect((result.output as { body: string }).body).toBe('中文正文')
       expect(result.output as Record<string, unknown>).not.toHaveProperty('bodyBase64')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('binary 模式超大响应按 15KB 截断并标 truncated=true，避免塞爆模型上下文', async () => {
+    const big = new Uint8Array(64 * 1024).fill(0xab)
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(big, { status: 200 })))
+    try {
+      const result = await http.execute(context({ url: 'https://example.com/big.bin', binary: true }))
+      expect(result.status).toBe('success')
+      const out = result.output as { bodyBase64: string; truncated: boolean }
+      expect(out.truncated).toBe(true)
+      expect(out.bodyBase64.length).toBeLessThanOrEqual(20_000)
     } finally {
       vi.unstubAllGlobals()
     }

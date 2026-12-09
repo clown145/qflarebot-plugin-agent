@@ -826,3 +826,63 @@ describe('取消后的 release 保留 cancelled 状态', () => {
     expect(run?.status).toBe('failed')
   })
 })
+
+describe('危险工具二次确认状态机（confirm:dangerous）', () => {
+  it('同用户在有效期内显式回复确认后仅获得对应工具名的单次放行，其他用户或后续消息不生效', async () => {
+    const { obj } = makeObject()
+    const first = await obj.submit(message({ userId: 'admin-1', text: '删掉旧数据' }))
+    await obj.release(first.runId!, {
+      ok: true,
+      pendingConfirmation: {
+        userId: 'admin-1',
+        expiresAt: Date.now() + 120_000,
+        tools: ['plugin.ops.delete'],
+      },
+    })
+
+    // 其他群成员说「确认」不能冒充解锁，也不销毁原用户的待确认窗口
+    const other = await obj.submit(message({ userId: 'member-2', text: '确认' }))
+    expect(other.message?.allowDangerous).toBeUndefined()
+    expect(other.message?.allowedDangerousTools).toBeUndefined()
+    await obj.release(other.runId!, { ok: true })
+
+    // 原用户显式确认 → 仅这一轮放行指定危险工具，不签发全局 allowDangerous
+    const confirmed = await obj.submit(message({ userId: 'admin-1', text: '确认' }))
+    expect(confirmed.message?.allowDangerous).toBeUndefined()
+    expect(confirmed.message?.allowedDangerousTools).toEqual(['plugin.ops.delete'])
+    await obj.release(confirmed.runId!, { ok: true })
+
+    // 单次消费：下一轮不再带任何放行标记
+    const next = await obj.submit(message({ userId: 'admin-1', text: '确认' }))
+    expect(next.message?.allowDangerous).toBeUndefined()
+    expect(next.message?.allowedDangerousTools).toBeUndefined()
+  })
+
+  it('release 同事务写入 summaryStage 与 discardedThrough，避免待摘要与锚点撕裂', async () => {
+    const { obj } = makeObject()
+    const r1 = await obj.submit(message({ text: '第一轮' }))
+    await obj.release(r1.runId!, {
+      ok: true,
+      history: [
+        { role: 'user', content: '第一轮', toolCallsJson: null, createdAt: 1 },
+        { role: 'assistant', content: '答1', toolCallsJson: null, createdAt: 2 },
+      ],
+    })
+    const rowsBefore = await obj.history(10)
+    const r2 = await obj.submit(message({ text: '第二轮' }))
+    await obj.release(r2.runId!, {
+      ok: true,
+      history: [
+        { role: 'user', content: '第二轮', toolCallsJson: null, createdAt: 3 },
+        { role: 'assistant', content: '答2', toolCallsJson: null, createdAt: 4 },
+      ],
+      summaryStage: rowsBefore.map((row) => ({ id: row.id, role: row.role, content: row.content })),
+      discardedThrough: rowsBefore[rowsBefore.length - 1]!.id,
+    })
+
+    const pending = await obj.takePendingSummary()
+    expect(pending?.messages.map((m) => m.content)).toEqual(['第一轮', '答1'])
+    const loaded = await obj.history(10, true)
+    expect(loaded.map((row) => row.content)).toEqual(['第二轮', '答2'])
+  })
+})

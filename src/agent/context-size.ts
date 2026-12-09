@@ -39,7 +39,7 @@
  *
  * 这样在免费版「D1 写 10 万行/日、KV 写 1 千次/日」的约束下，压缩本身不产生任何额度消耗。
  */
-import type { ModelMessage } from '../types.js'
+import type { ModelMessage, ModelTool } from '../types.js'
 
 /** 估算一段文本的 token 数。CJK 约 0.6/字，其他约 0.3/字符（AstrBot 的经验值） */
 export function estimateTextTokens(text: string): number {
@@ -99,6 +99,16 @@ export function estimateMessagesTokens(messages: ModelMessage[]): number {
   return total
 }
 
+/** 估算下发给模型的工具 schema token 占用（避免上下文预算漏算 1k+ 的工具定义） */
+export function estimateToolsTokens(tools?: readonly ModelTool[]): number {
+  if (!tools?.length) return 0
+  let total = 0
+  for (const tool of tools) {
+    total += estimateTextTokens(`${tool.name} ${tool.description} ${JSON.stringify(tool.parameters)}`)
+  }
+  return total
+}
+
 /**
  * 修复工具调用配对。
  *
@@ -113,12 +123,17 @@ export function estimateMessagesTokens(messages: ModelMessage[]): number {
 export function fixMessages(messages: ModelMessage[]): ModelMessage[] {
   if (messages.length === 0) return messages
 
-  // 1) 先把开头的 system 段与其余分开（system 永远不动）
-  const systemPart: ModelMessage[] = []
+  // 1) 先把开头的 system 与 pinned（开场白/摘要）段与其余历史分开（固定前缀永远不动）
+  const prefixPart: ModelMessage[] = []
   let index = 0
   while (index < messages.length && messages[index]?.role === 'system') {
     const message = messages[index]
-    if (message) systemPart.push(message)
+    if (message) prefixPart.push(message)
+    index += 1
+  }
+  while (index < messages.length && messages[index]?.pinned) {
+    const message = messages[index]
+    if (message) prefixPart.push(message)
     index += 1
   }
 
@@ -174,11 +189,11 @@ export function fixMessages(messages: ModelMessage[]): ModelMessage[] {
   if (fixed.length > 0 && fixed[0]?.role !== 'user') {
     const firstUserIndex = fixed.findIndex((m) => m.role === 'user')
     // 完全没有 user：原样输出（调用方随后会补本轮 user 消息，这里不必强造）
-    if (firstUserIndex < 0) return [...systemPart, ...fixed]
-    return [...systemPart, ...fixed.slice(firstUserIndex)]
+    if (firstUserIndex < 0) return [...prefixPart, ...fixed]
+    return [...prefixPart, ...fixed.slice(firstUserIndex)]
   }
 
-  return [...systemPart, ...fixed]
+  return [...prefixPart, ...fixed]
 }
 
 /** 一轮 = 一个 user 段 + 紧随其后的所有非 user 段 */
@@ -251,11 +266,46 @@ export interface CompactResult {
  * 但截断得太狠会让模型看不到关键字段（搜索结果、HTTP 响应体往往前面是正文、
  * 后面是噪声），所以保留头部 + 尾部，中间的省略号明确告诉模型「被截断了」。
  */
-const TOOL_RESULT_TOKEN_LIMIT = 2_000
+export const TOOL_RESULT_TOKEN_LIMIT = 2_000
 
 /** 截断时保留的头部/尾部比例（头 70%、尾 20%，中间省略 10%） */
 const TOOL_RESULT_HEAD_RATIO = 0.7
 const TOOL_RESULT_TAIL_RATIO = 0.2
+
+/** 批量压缩的低水位比例：跨过高水位后一次压到 65%，为后续多轮留出稳定的前缀缓存窗口 */
+const COMPACT_LOW_WATER_RATIO = 0.65
+
+/**
+ * 截断单条超大工具结果文本。
+ *
+ * 供两处共用：
+ * 1. 工具结果刚入队 `state.messages` 时就地截断，避免后续步数回头改写已发出的消息击穿同轮缓存；
+ * 2. `compactMessages` 作为兜底，处理调用方预塞进来的大工具结果。
+ */
+export function truncateToolResultContent(
+  content: string,
+  limitTokens = TOOL_RESULT_TOKEN_LIMIT,
+): { content: string; truncated: boolean } {
+  const estimated = estimateTextTokens(content)
+  if (estimated <= limitTokens || content.length === 0) return { content, truncated: false }
+
+  // 按实际内容的平均 token/字符 比例反推字符预算（CJK ~0.6、ASCII/JSON ~0.3），
+  // 既避免纯英文/JSON 被腰斩到预算一半以下，又保证截断后不超过上限。
+  const tokensPerChar = Math.max(0.3, estimated / content.length)
+  const chars = Math.max(256, Math.floor(limitTokens / tokensPerChar))
+  const head = Math.floor(chars * TOOL_RESULT_HEAD_RATIO)
+  const tail = Math.floor(chars * TOOL_RESULT_TAIL_RATIO)
+  if (head + tail >= content.length) return { content, truncated: false }
+
+  const omitted = content.length - head - tail
+  return {
+    truncated: true,
+    content:
+      `${content.slice(0, head)}\n\n…（工具结果过长，已省略中间的 ${omitted} 个字符；` +
+      `如需完整内容请缩小查询范围后重试）…\n\n` +
+      content.slice(content.length - tail),
+  }
+}
 
 /**
  * 把超大的工具结果截断到 `TOOL_RESULT_TOKEN_LIMIT` 以内。
@@ -273,43 +323,25 @@ export function truncateOversizedToolResults(
   let truncated = 0
   const out = messages.map((message) => {
     if (message.role !== 'tool') return message
-    if (estimateTextTokens(message.content) <= limitTokens) return message
-
-    // 按 token 估算反推字符预算：CJK 0.6/字、其它 0.3/字符。
-    // 这里直接按「最坏情况」估：保守地多截一点没关系，多留一次请求可能就超上下文
-    const chars = Math.max(256, Math.ceil(limitTokens / 0.6))
-    const head = Math.floor(chars * TOOL_RESULT_HEAD_RATIO)
-    const tail = Math.floor(chars * TOOL_RESULT_TAIL_RATIO)
-    const content = message.content
-    const omitted = content.length - head - tail
+    const clipped = truncateToolResultContent(message.content, limitTokens)
+    if (!clipped.truncated) return message
     truncated += 1
-    return {
-      ...message,
-      content:
-        `${content.slice(0, head)}\n\n…（工具结果过长，已省略中间的 ${omitted} 个字符；` +
-        `如需完整内容请缩小查询范围后重试）…\n\n` +
-        content.slice(content.length - tail),
-    }
+    return { ...message, content: clipped.content }
   })
   return { messages: out, truncated }
 }
 
 /**
- * 按阈值丢轮（AstrBot 的 `truncate` 模式）。
+ * 按高/低水位批量丢轮（对前缀缓存友好）：
  *
- * 关键行为：
- * - **只丢整轮**，所以工具配对是结构保证的；
- * - **至少保留最新一轮**：用户刚说的话不能丢，否则模型答非所问；
- * - 丢完再跑一次 `fixMessages` 兜底（比如开头是 assistant 被人格撑起来的情况）。
- *
- * 不做「一次丢到阈值以下」的断崖式清理：AstrBot 每次只丢最老的一轮（渐进棘轮），
- * 这样上下文是**缓慢变旧**而不是突然失去一大段。这里采用同样的策略：
- * 每轮丢掉最老的一轮直到低于阈值，但**一次调用最多丢一半的轮**，
- * 避免上下文抖动过大。
+ * - 只有总量超过 `maxTokens`（高水位）才触发压缩；
+ * - 一旦触发，一次性从最老的未固定历史丢到 `targetTokens`（默认 65% 低水位），
+ *   最多丢一半的轮且始终保留最新 1 轮，让后续多轮共享同一段前缀而不每轮击穿缓存；
+ * - 开头的 `pinned` 消息（人格开场白、会话摘要）不参与丢弃，永远保留在历史之前。
  */
 export function compactMessages(
   messages: ModelMessage[],
-  options: { maxTokens: number; systemTokens?: number },
+  options: { maxTokens: number; systemTokens?: number; targetTokens?: number },
 ): CompactResult {
   const tokensBefore = estimateMessagesTokens(messages)
   const totalBefore = tokensBefore + (options.systemTokens ?? 0)
@@ -325,40 +357,39 @@ export function compactMessages(
 
   if (totalBefore <= options.maxTokens) return none()
 
-  const rounds = splitIntoRounds(messages)
+  // 开头的 pinned 消息（beginDialogs / summary）受保护，不参与按轮丢弃
+  let pinnedEnd = 0
+  while (pinnedEnd < messages.length && messages[pinnedEnd]?.pinned) pinnedEnd += 1
+  const pinnedMessages = messages.slice(0, pinnedEnd)
+  const compactable = messages.slice(pinnedEnd)
+
+  const rounds = splitIntoRounds(compactable)
 
   // 只有一轮时**不能丢轮**——丢了等于把本轮问题删了。
-  //
-  // 但「不丢轮」不等于「不压缩」：一次 run 里模型可以连着调十几个工具，
-  // 每个结果都塞进 messages，全都属于同一轮。实测 1 条 user + 6 个巨大的
-  // tool 结果 ≈ 72,063 token，而 maxTokens=1000，droppedRounds 却是 0——
-  // 压缩形同虚设，下一次模型调用直接超上下文。
-  //
-  // 所以单轮时改为**截断超大的 tool 结果**：不删消息、不动 toolCalls，
-  // 配对结构不变（不拆散成对），只是把每条 tool content 压到上限内。
+  // 单轮时改为截断超大的 tool 结果：不删消息、不动 toolCalls，配对结构不变。
   if (rounds.length <= 1) {
-    const { messages: truncatedMessages, truncated } = truncateOversizedToolResults(messages)
+    const { messages: truncatedMessages, truncated } = truncateOversizedToolResults(compactable)
     if (truncated === 0) return none()
-    const truncatedAfter = estimateMessagesTokens(truncatedMessages)
-    // 极端情况：截断后仍然超阈值（消息太多）。此时也没法再做什么——
-    // 丢轮会丢问题、丢 tool 会破坏配对，只能交给调用方的 max_model_steps 兜住
+    const merged = [...pinnedMessages, ...truncatedMessages]
     return {
-      messages: truncatedMessages,
+      messages: merged,
       droppedRounds: 0,
       truncatedToolResults: truncated,
       droppedMessages: [],
       tokensBefore,
-      tokensAfter: truncatedAfter,
+      tokensAfter: estimateMessagesTokens(merged),
     }
   }
 
   let dropped = 0
   let kept = rounds
   const maxDrop = Math.max(1, Math.floor(rounds.length / 2))
+  const targetTokens =
+    options.targetTokens ?? Math.floor(options.maxTokens * COMPACT_LOW_WATER_RATIO)
   let used = totalBefore
 
-  // 从最老的开始丢，直到低于阈值或达到丢弃上限，但始终保留最后 1 轮
-  while (kept.length > 1 && used > options.maxTokens && dropped < maxDrop) {
+  // 超过高水位后一次压到低水位（或达到单次上限），始终保留最新 1 轮
+  while (kept.length > 1 && used > targetTokens && dropped < maxDrop) {
     const removed = kept[0]
     if (!removed) break
     used -= removed.tokens
@@ -368,11 +399,9 @@ export function compactMessages(
 
   if (dropped === 0) return none()
 
-  // 丢完轮再截断剩下的超大工具结果：丢轮和截断是两件事，
-  // 只丢轮可能仍然不够（最后一轮自己就超阈值），配合起来才真的能压住
   const keptMessages = kept.flatMap((round) => round.messages)
   const { messages: truncatedMessages, truncated } = truncateOversizedToolResults(keptMessages)
-  const compacted = fixMessages(truncatedMessages)
+  const compacted = fixMessages([...pinnedMessages, ...truncatedMessages])
   const droppedMessages = rounds
     .slice(0, dropped)
     .flatMap((round) => round.messages)
@@ -416,14 +445,15 @@ export interface StoredSummary {
  */
 const SUMMARY_ACK = 'Acknowledged the summary of our previous conversation history.'
 
-/** 把摘要包成一对模型消息 */
+/** 把摘要包成一对模型消息（标记 pinned，压缩时不优先丢弃） */
 export function summaryMessages(summary: StoredSummary): ModelMessage[] {
   return [
     {
       role: 'user',
       content: `Our previous history conversation summary: ${summary.content}`,
+      pinned: 'summary',
     },
-    { role: 'assistant', content: SUMMARY_ACK },
+    { role: 'assistant', content: SUMMARY_ACK, pinned: 'summary' },
   ]
 }
 

@@ -131,37 +131,47 @@ describe('技能接通 buildMessages', () => {
     expect(catalogIndex).toBeLessThan(lastUser + 1)
   })
 
-  it('不传技能时不多注入任何 system 消息', () => {
+  it('不传技能时 system 不包含技能目录，传目录时合并进唯一的开头 system 消息', () => {
     const withSkills = buildMessages(message, [], { ...baseOptions, skillCatalog: catalog })
     const without = buildMessages(message, [], baseOptions)
-    expect(withSkills.length).toBeGreaterThan(without.length)
+    expect(withSkills.filter((m) => m.role === 'system')).toHaveLength(1)
     expect(without.filter((m) => m.role === 'system')).toHaveLength(1)
+    expect(String(withSkills[0]?.content)).toContain('## 可用技能')
+    expect(String(without[0]?.content)).not.toContain('## 可用技能')
   })
 
-  it('激活的技能正文被注入', () => {
+  it('激活的技能正文附在本轮 user 消息（全部历史之后），不改写 system 或历史前缀', () => {
+    const history: HistoryRow[] = [
+      { role: 'user', content: '旧问题', toolCallsJson: null, createdAt: 1 },
+      { role: 'assistant', content: '旧回答', toolCallsJson: null, createdAt: 2 },
+    ]
+    const plain = buildMessages(message, history, { ...baseOptions, skillCatalog: catalog })
+    const withActive = buildMessages(message, history, {
+      ...baseOptions,
+      skillCatalog: catalog,
+      activeSkill,
+    })
+    // 只有一个开头 system 消息，且历史之前的前缀完全不变
+    expect(withActive.filter((m) => m.role === 'system')).toHaveLength(1)
+    expect(withActive.slice(0, -1)).toEqual(plain.slice(0, -1))
+    const last = withActive.at(-1)
+    expect(last?.role).toBe('user')
+    expect(String(last && 'content' in last ? last.content : '')).toContain('拉取提交')
+  })
+
+  it('目录在前（system）、激活正文在后（本轮 user）', () => {
     const messages = buildMessages(message, [], {
       ...baseOptions,
       skillCatalog: catalog,
       activeSkill,
     })
-    const injected = messages.some(
-      (m) => m.role === 'system' && m.content.includes('拉取提交'),
+    const catalogIndex = messages.findIndex(
+      (m) => m.role === 'system' && typeof m.content === 'string' && m.content.includes('report'),
     )
-    expect(injected).toBe(true)
-  })
-
-  it('目录在前、正文在后', () => {
-    const messages = buildMessages(message, [], {
-      ...baseOptions,
-      skillCatalog: catalog,
-      activeSkill,
-    })
-    const systemTexts = messages.flatMap((m) =>
-      m.role === 'system' ? [m.content] : [],
+    const bodyIndex = messages.findIndex(
+      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('拉取提交'),
     )
-    const catalogIndex = systemTexts.findIndex((text) => text.includes('report'))
-    const bodyIndex = systemTexts.findIndex((text) => text.includes('拉取提交'))
-    expect(catalogIndex).toBeGreaterThan(-1)
+    expect(catalogIndex).toBe(0)
     expect(bodyIndex).toBeGreaterThan(catalogIndex)
   })
 

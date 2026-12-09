@@ -264,4 +264,67 @@ describe('单轮内截断超大工具结果的接线', () => {
     const idsAfter = toolsAfter.map((m) => String((m as { tool_call_id?: string }).tool_call_id))
     expect(idsAfter).toEqual(['c0', 'c1', 'c2', 'c3', 'c4', 'c5'])
   })
+
+  it('工具返回超大输出时入队即截断：第 3 步严格沿用第 2 步前缀，不会回头改写已发出的 tool 消息', async () => {
+    const sentRequests: ModelMessage[][] = []
+    let step = 0
+    const llm = {
+      ...fakeLLM('完成', sentRequests),
+      chat: async (request: { messages: unknown[] }) => {
+        sentRequests.push(structuredClone(request.messages) as ModelMessage[])
+        step += 1
+        if (step === 1) {
+          return {
+            text: '',
+            tool_calls: [{ id: 'c1', name: 'big', arguments: '{}' }],
+            alias: 'chat',
+            provider: 'mock',
+            model: 'mock',
+            latency_ms: 1,
+          }
+        }
+        if (step === 2) {
+          return {
+            text: '',
+            tool_calls: [{ id: 'c2', name: 'big', arguments: '{}' }],
+            alias: 'chat',
+            provider: 'mock',
+            model: 'mock',
+            latency_ms: 1,
+          }
+        }
+        return { text: '全部读完', alias: 'chat', provider: 'mock', model: 'mock', latency_ms: 1 }
+      },
+    } as LLMService
+
+    const bigTool = {
+      source: { type: 'builtin' as const, id: 'big', name: 'big' },
+      definition: {
+        name: 'big',
+        description: '返回超大正文',
+        inputSchema: { type: 'object', properties: {} },
+        permission: { level: 1 as const, scopes: [] },
+        sideEffect: 'none' as const,
+        timeoutMs: 1_000,
+      },
+      execute: async () => ({ status: 'success' as const, output: '大段正文内容'.repeat(2_000) }),
+    }
+
+    await runAgentLoop({
+      llm,
+      registry: createToolRegistry([bigTool]),
+      logger,
+      model: 'chat',
+      messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '连续查两次' }],
+      maxModelSteps: 5,
+      maxToolCalls: 5,
+      requestTimeoutMs: 1_000,
+      toolContext,
+      compaction: { mode: 'truncate', maxTokens: 5_000 },
+    })
+
+    expect(sentRequests).toHaveLength(3)
+    // 第 2 步发出的第 1 条 tool 消息已就地截断，第 3 步的前缀必须与第 2 步逐字一致（不击穿同轮缓存）
+    expect(sentRequests[2]!.slice(0, sentRequests[1]!.length)).toEqual(sentRequests[1])
+  })
 })

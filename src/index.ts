@@ -29,7 +29,7 @@ import { configSchema, defaultConfig } from './config/index.js'
 import { Agent } from './do/agent-object.js'
 import type { InboundMessage } from './types.js'
 import type { LLMService } from './llm/contract.js'
-import { executeRun, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
+import { dayKey, executeRun, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
 import { coreTools } from './agent/plugin-tool-adapter.js'
 import { conversationKey, isTextMessage, toInboundMessage } from './agent/inbound.js'
 import { decideWake } from './agent/wake.js'
@@ -43,6 +43,7 @@ import { SCHEMA_STATEMENTS } from './store/schema.js'
 import { ensureColumnMigrations } from './store/migrate.js'
 import {
   advanceSchedule,
+  bumpDailyStats,
   cancelSchedule,
   listDueSchedules,
   listDailyStats,
@@ -286,12 +287,18 @@ export default definePlugin<AgentConfig>({
           `- 正在回答：${size.locked ? '是' : '否'}`,
         ]
         if (today) {
+          const cached = today.cached_tokens ?? 0
+          const hitRate =
+            cached > 0 && today.input_tokens > 0
+              ? `（命中率 ${Math.round((cached / today.input_tokens) * 100)}%）`
+              : ''
           lines.push(
             '',
             '今天（所有会话合计）：',
             `- 回答次数：${today.runs}`,
             `- 工具调用：${today.tool_calls}`,
             `- 输入 token：${today.input_tokens}`,
+            ...(cached > 0 ? [`- 缓存命中 token：${cached}${hitRate}`] : []),
             `- 输出 token：${today.output_tokens}`,
           )
         } else {
@@ -633,7 +640,7 @@ async function admitInbound(
     const check = checkContent([text, session.quote?.content].filter(Boolean).join('\n'), keywords)
     if (check.blocked) {
       logger.warn('入站内容命中安全关键词，已拒绝', {
-        conversation: conversationKey(session),
+        conversation: conversationKey(session, config.isolate_sessions),
         // 日志里记命中的词便于运维排查，但不回给用户（否则等于交出规则）
         matched: check.matched,
       })
@@ -653,6 +660,7 @@ async function admitInbound(
 async function resolveLlmOrExplain(
   session: Session,
   ctx: PluginContext<AgentConfig>,
+  config: AgentConfig,
 ): Promise<LLMService | null> {
   try {
     return ctx.service<LLMService>('llm')
@@ -661,7 +669,7 @@ async function resolveLlmOrExplain(
       .reply('Agent 需要的「LLM 接口」插件没有启用。请在面板的插件页启用它，或者先安装。')
       .catch(() => false)
     ctx.logger.error('llm 服务不可用，无法处理消息', {
-      conversation: conversationKey(session),
+      conversation: conversationKey(session, config.isolate_sessions),
     })
     return null
   }
@@ -719,7 +727,7 @@ async function handleMessage(
 
   if (!(await admitInbound(session, ctx, config, text))) return
 
-  const llm = await resolveLlmOrExplain(session, ctx)
+  const llm = await resolveLlmOrExplain(session, ctx, config)
   if (!llm) return
 
   const message = await prepareInbound(session, text, config, llm)
@@ -867,6 +875,9 @@ async function maybeSummarize(
       model: config.model,
       logger: ctx.logger,
       existing,
+      onUsage: async (usage) => {
+        await bumpDailyStats(ctx.db, dayKey(config.timezone), usage)
+      },
     })
   } catch (error) {
     // 摘要失败不能拖累这个会话的滞留 run 恢复

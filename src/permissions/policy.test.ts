@@ -220,6 +220,21 @@ describe('evaluateToolPermission（照搬原文的三步判定）', () => {
     expect(decision.allowed).toBe(true)
   })
 
+  it('按工具名收敛确认（allowedDangerousTools）时只放行已确认的工具，其他危险工具仍拦截', async () => {
+    const allowed = await evaluateToolPermission(
+      tool({ name: 'danger.delete', sideEffect: 'dangerous' }),
+      context({ actorRole: 'admin', allowedDangerousTools: ['danger.delete'] }),
+    )
+    expect(allowed.allowed).toBe(true)
+
+    const other = await evaluateToolPermission(
+      tool({ name: 'danger.drop', sideEffect: 'dangerous' }),
+      context({ actorRole: 'admin', allowedDangerousTools: ['danger.delete'] }),
+    )
+    expect(other.allowed).toBe(false)
+    expect(other.needsConfirmation).toBe(true)
+  })
+
   it('策略不过时不提确认，直接拒', async () => {
     const decision = await evaluateToolPermission(
       tool({ permission: { level: 4, scopes: [] } }),

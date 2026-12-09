@@ -5,7 +5,12 @@
  */
 import type { Logger } from '@qqbot/sdk'
 import { callLLM, LLMCallError, type LLMCallOptions } from '../llm/client.js'
-import { compactMessages, estimateMessagesTokens } from './context-size.js'
+import {
+  compactMessages,
+  estimateMessagesTokens,
+  estimateToolsTokens,
+  truncateToolResultContent,
+} from './context-size.js'
 import type { SummaryInput } from '../do/agent-object.js'
 import type { LLMService } from '../llm/contract.js'
 import type { HistoryToolTrace, HistoryUserInput, ModelMessage, ModelResponse, ModelToolCall } from '../types.js'
@@ -24,9 +29,11 @@ export interface LoopCheckpoint {
   steps: number
   usedToolCalls: number
   repliedByTool: boolean
-  usage: { inputTokens: number; outputTokens: number }
+  usage: { inputTokens: number; outputTokens: number; cachedTokens?: number }
   compactedRounds: number
   droppedForSummary: SummaryInput[]
+  /** 本轮压缩丢弃到的最后一条历史键，用于持久化前缀锚点 */
+  discardedThrough?: string
   contextTokens: number
   toolTraces: HistoryToolTrace[]
   outbound: import('../tools/types.js').OutboundMedia[]
@@ -105,9 +112,11 @@ export interface LoopResult {
   repliedByTool: boolean
   steps: number
   toolCalls: number
-  usage: { inputTokens: number; outputTokens: number }
+  usage: { inputTokens: number; outputTokens: number; cachedTokens: number }
   /** 本次 run 里压缩丢掉的轮数（0 = 没压）。排障用 */
   compactedRounds: number
+  /** 本次 run 压缩丢弃到的最后一条历史键（供持久化前缀锚点） */
+  discardedThrough?: string
   /**
    * 被压缩丢掉的轮次正文（只含 user / assistant，按时间顺序）。
    *
@@ -182,14 +191,18 @@ function sleep(ms: number): Promise<void> {
  * 这里消息数组、工具执行状态、已累计的 usage 全部原地保留，
  * 失败的只有这一次 HTTP 调用。
  */
+const BUDGET_RESERVE_MS = 1_500
+/** 发起单次模型调用所需的最低剩余窗口（毫秒）；大于此值即按剩余时间收紧超时继续内联执行 */
+const MIN_LLM_BUDGET_MS = 6_000
+
 async function callLLMWithRetry(
   llm: LLMService,
-  request: LLMCallOptions,
+  request: Omit<LLMCallOptions, 'timeoutMs'>,
   retry: LoopOptions['retry'],
   logger: Logger,
   step: number,
   checkCancelled: () => Promise<void>,
-  checkBudget: (delayMs?: number) => void,
+  resolveTimeout: (delayMs?: number) => number,
   retriesUsed: number,
   saveRetry: (attempt: number) => Promise<void>,
 ): Promise<ModelResponse> {
@@ -199,9 +212,9 @@ async function callLLMWithRetry(
   for (let attempt = retriesUsed; ; attempt += 1) {
     // 重试等待期间也可能被 /stop；不要再发下一次模型请求。
     if (attempt > 0) await checkCancelled()
-    checkBudget()
+    const timeoutMs = resolveTimeout()
     try {
-      return await callLLM(llm, request)
+      return await callLLM(llm, { ...request, timeoutMs })
     } catch (error) {
       // abort 与「上游返回错误」要分开：用户按了 /stop 之后 LLM 层会抛一个
       // 带 code='aborted' 的错误，它落到普通错误路径会变成一条「模型调用失败」
@@ -209,7 +222,7 @@ async function callLLMWithRetry(
       if (request.signal?.aborted) throw new LoopCancelledError()
       if (attempt >= attempts || !isRetryableError(error)) throw error
       await saveRetry(attempt + 1)
-      checkBudget(delayMs)
+      resolveTimeout(delayMs)
       const described = error instanceof LLMCallError ? error.message : String(error)
       logger.warn('模型调用可重试错误，重试这一次调用', {
         step,
@@ -248,20 +261,30 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
   const { llm, registry, logger, model, maxModelSteps, requestTimeoutMs, toolContext } = options
   const state: LoopCheckpoint = options.checkpoint ? structuredClone(options.checkpoint) : {
     version: 1, model, messages: [...options.messages], steps: 0, usedToolCalls: 0,
-    repliedByTool: false, usage: { inputTokens: 0, outputTokens: 0 },
+    repliedByTool: false, usage: { inputTokens: 0, outputTokens: 0, cachedTokens: 0 },
     compactedRounds: 0, droppedForSummary: [], contextTokens: 0,
     toolTraces: [], outbound: [], pending: [],
   }
+  state.usage.cachedTokens ??= 0
   const bindings = Object.fromEntries(registry.list().flatMap(t => t.definition.binding ? [[t.definition.name, t.definition.binding]] : []))
   state.toolBindings ??= options.checkpoint ? {} : bindings
   const tools = toModelTools(registry.list().filter(t => !t.definition.binding || state.toolBindings?.[t.definition.name]?.revision === t.definition.binding.revision))
+  const toolsTokens = estimateToolsTokens(tools)
   const allowedToolNames = new Set(tools.map(t => t.name))
   const persist = async () => { await options.onCheckpoint?.(state) }
   const budget = (operationMs: number) => {
-    if (options.deadline !== undefined && Date.now() + operationMs + 1_500 > options.deadline) throw new LoopYieldError()
+    if (options.deadline !== undefined && Date.now() + operationMs + BUDGET_RESERVE_MS > options.deadline) throw new LoopYieldError()
   }
-  // 在第一次网络请求之前也保存，硬中断后沿用同一份上下文。
-  await persist()
+  // 只读 LLM 调用按剩余预算收紧超时，只要剩够最低可用窗口就继续内联跑完，不再要求剩满整个 requestTimeoutMs。
+  const llmTimeoutFor = (delayMs = 0): number => {
+    if (options.deadline === undefined) return requestTimeoutMs
+    const remaining = options.deadline - Date.now() - delayMs - BUDGET_RESERVE_MS
+    const minRequired = Math.min(requestTimeoutMs, MIN_LLM_BUDGET_MS)
+    if (remaining < minRequired) throw new LoopYieldError()
+    return Math.min(requestTimeoutMs, remaining)
+  }
+  // 首次网络请求前再保存检查点，避免开头连续两次写入相同内容。
+  let dirty = !options.checkpoint
 
   while (true) {
     await throwIfCancelled(options)
@@ -287,6 +310,7 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
         state.usedToolCalls++
         state.inFlight = { id: toolCall.id, name: toolCall.name, sideEffect: tool?.definition.sideEffect ?? 'none' }
         await persist()
+        dirty = false
       }
       const execution = await executeAgentToolCall({ registry, toolCall, allowedToolNames, context: { ...toolContext, stepId: String(state.steps), signal: options.signal, deadline: options.deadline }, logger })
       if (execution.result.status === 'unknown') {
@@ -300,59 +324,97 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
       }
       if (execution.result.artifacts?.length) state.outbound.push(...execution.result.artifacts)
       state.toolTraces.push(toToolTrace(toolCall.name, toolCall.arguments, execution.result))
-      state.messages.push(execution.resultMessage)
+      // 工具结果入队时就地截断超大输出，避免后续步数超限后回头改写已发出的 tool 消息击穿同轮缓存。
+      let resultMessage = execution.resultMessage
+      if (options.compaction?.mode !== 'off' && resultMessage.role === 'tool') {
+        const clipped = truncateToolResultContent(resultMessage.content)
+        if (clipped.truncated) resultMessage = { ...resultMessage, content: clipped.content }
+      }
+      state.messages.push(resultMessage)
       state.pending.shift()
       delete state.inFlight
       await persist()
+      dirty = false
       await throwIfCancelled(options)
     }
 
     if (state.steps >= maxModelSteps) {
       throw new LoopLimitError(`一次对话最多推理 ${maxModelSteps} 步，已经用完。可以让我少做几步，或者把任务拆开。`)
     }
-    budget(requestTimeoutMs)
+    llmTimeoutFor()
     await options.onStep?.(state.steps + 1)
     await throwIfCancelled(options)
     const compaction = options.compaction
     if (compaction && compaction.mode !== 'off') {
-      const system = state.messages.filter(m => m.role === 'system')
-      const systemTokens = estimateMessagesTokens(system)
-      const compacted = compactMessages(state.messages.filter(m => m.role !== 'system'), { maxTokens: compaction.maxTokens, systemTokens })
+      // 只提取开头的 system + pinned（开场白/摘要）作为不可移动前缀，不重排消息、不误丢开场白和摘要。
+      let prefixEnd = 0
+      while (prefixEnd < state.messages.length && state.messages[prefixEnd]?.role === 'system') prefixEnd += 1
+      while (prefixEnd < state.messages.length && state.messages[prefixEnd]?.pinned) prefixEnd += 1
+      const prefix = state.messages.slice(0, prefixEnd)
+      const compactable = state.messages.slice(prefixEnd)
+      const prefixTokens = estimateMessagesTokens(prefix) + toolsTokens
+      const compacted = compactMessages(compactable, { maxTokens: compaction.maxTokens, systemTokens: prefixTokens })
       if (compacted.droppedRounds || compacted.truncatedToolResults) {
         state.compactedRounds += compacted.droppedRounds
         for (const message of compacted.droppedMessages) {
+          if (message.historyId && (!state.discardedThrough || message.historyId > state.discardedThrough)) {
+            state.discardedThrough = message.historyId
+          }
           if (message.role === 'tool' || message.role === 'system') continue
           const content = typeof message.content === 'string' ? message.content :
             (message.content ?? []).map(p => p.type === 'text' ? p.text : '[图片]').join('\n')
           if (content.trim()) state.droppedForSummary.push({ role: message.role, content, ...(message.historyId ? { id: message.historyId } : {}) })
         }
-        state.messages = [...system, ...compacted.messages]
+        state.messages = [...prefix, ...compacted.messages]
+        dirty = true
         logger.info('上下文已压缩', { droppedRounds: compacted.droppedRounds, tokensBefore: compacted.tokensBefore, tokensAfter: compacted.tokensAfter })
       }
-      state.contextTokens = compacted.tokensAfter + systemTokens
-    } else state.contextTokens = estimateMessagesTokens(state.messages)
-    await persist()
+      state.contextTokens = compacted.tokensAfter + prefixTokens
+    } else state.contextTokens = estimateMessagesTokens(state.messages) + toolsTokens
+    if (dirty) {
+      await persist()
+      dirty = false
+    }
     const response = await callLLMWithRetry(llm, {
       model: state.model ?? model, messages: state.messages, ...(tools.length ? { tools } : {}),
-      timeoutMs: requestTimeoutMs, ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(toolContext.conversationId ? { cacheKey: toolContext.conversationId } : {}),
     }, options.retry, logger, state.steps + 1, () => throwIfCancelled(options),
-    (delayMs = 0) => budget(requestTimeoutMs + delayMs), state.modelRetries ?? 0,
-    async attempt => { state.modelRetries = attempt; await persist() })
+    (delayMs = 0) => llmTimeoutFor(delayMs), state.modelRetries ?? 0,
+    async attempt => { state.modelRetries = attempt; await persist(); dirty = false })
     await throwIfCancelled(options)
     delete state.modelRetries
     state.steps++
     state.usage.inputTokens += response.usage?.inputTokens ?? 0
     state.usage.outputTokens += response.usage?.outputTokens ?? 0
-    logger.debug('模型返回', { step: state.steps, toolCalls: response.toolCalls.length, hasContent: Boolean(response.content) })
+    state.usage.cachedTokens = (state.usage.cachedTokens ?? 0) + (response.usage?.cachedTokens ?? 0)
+    if (response.usage?.inputTokens !== undefined) {
+      state.contextTokens = response.usage.inputTokens
+    }
+    logger.debug('模型返回', {
+      step: state.steps,
+      toolCalls: response.toolCalls.length,
+      hasContent: Boolean(response.content),
+      ...(response.usage?.inputTokens !== undefined ? { inputTokens: response.usage.inputTokens } : {}),
+      ...(response.usage?.cachedTokens !== undefined ? { cachedTokens: response.usage.cachedTokens } : {}),
+    })
     if (!response.toolCalls.length) {
       state.result = {
         ...(response.content ? { reply: response.content } : {}),
         ...(response.reasoning !== undefined ? { reasoning: response.reasoning } : {}),
         repliedByTool: state.repliedByTool, steps: state.steps, toolCalls: state.usedToolCalls,
-        usage: state.usage, compactedRounds: state.compactedRounds,
+        usage: {
+          inputTokens: state.usage.inputTokens,
+          outputTokens: state.usage.outputTokens,
+          cachedTokens: state.usage.cachedTokens ?? 0,
+        },
+        compactedRounds: state.compactedRounds,
+        ...(state.discardedThrough ? { discardedThrough: state.discardedThrough } : {}),
         droppedForSummary: state.droppedForSummary, contextTokens: state.contextTokens,
         toolTraces: state.toolTraces, outbound: state.outbound,
       }
+      // 终态已生成，恢复时直接返回 state.result，不再需要把完整历史和 base64 图片重复写入后续交付检查点。
+      state.messages = []
     } else {
       state.messages.push({ role: 'assistant', content: response.content ?? '', toolCalls: response.toolCalls,
         ...(response.reasoning !== undefined ? { reasoning: response.reasoning } : {}),
@@ -362,6 +424,7 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
       state.pending = [...response.toolCalls]
     }
     await persist()
+    dirty = false
   }
 }
 

@@ -43,13 +43,15 @@ export interface LLMThoughtSignature {
   tool_name?: string
 }
 
-/** Anthropic 的 thinking / redacted_thinking block，正文与签名不可分开。 */
+/** Anthropic / OpenAI Responses 的推理上下文，正文与签名不可分开。 */
 export interface LLMReasoningSignature {
   part_index: number
-  block_type: 'thinking' | 'redacted_thinking'
+  block_type: 'thinking' | 'redacted_thinking' | 'responses_reasoning'
   thinking?: string
   signature?: string
   data?: string
+  id?: string
+  summary?: string[]
 }
 
 export interface LLMChatMessage {
@@ -79,6 +81,8 @@ export interface LLMChatRequest {
   json?: boolean
   timeout_ms?: number
   signal?: AbortSignal
+  /** 可选的提示词缓存键（由 plugin-llm 仅对官方 OpenAI / Responses 映射为 prompt_cache_key） */
+  cache_key?: string
   extra_body?: Record<string, unknown>
 }
 
@@ -86,6 +90,16 @@ export interface LLMUsage {
   input_tokens?: number
   output_tokens?: number
   total_tokens?: number
+  /** 前缀缓存命中的输入 token（OpenAI / DeepSeek / Gemini 透传字段，若提供方返回则自动统计） */
+  cached_tokens?: number
+  /** Anthropic 缓存读取输入 token */
+  cache_read_input_tokens?: number
+  /** Anthropic 缓存写入输入 token */
+  cache_creation_input_tokens?: number
+  /** OpenAI Chat Completions 原始嵌套明细（兼容直接透传） */
+  prompt_tokens_details?: {
+    cached_tokens?: number
+  }
 }
 
 export interface LLMChatResult {

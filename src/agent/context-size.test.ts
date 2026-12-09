@@ -603,4 +603,37 @@ describe('单轮工具循环的压缩（截断超大工具结果）', () => {
       }
     }
   })
+
+  it('pinned 的开场白和会话摘要不会被压缩优先丢弃', () => {
+    const long = '历史内容'.repeat(300)
+    const messages: ModelMessage[] = [
+      { role: 'user', content: '开场白问', pinned: 'begin_dialog' },
+      { role: 'assistant', content: '开场白答', pinned: 'begin_dialog' },
+      ...summaryMessages({ content: '长期记忆摘要', generatedAt: 1, coveredMessages: 10 }),
+      user(`旧轮1 ${long}`),
+      assistant(`旧答1 ${long}`),
+      user(`旧轮2 ${long}`),
+      assistant(`旧答2 ${long}`),
+      user('最新问题'),
+    ]
+    const result = compactMessages(messages, { maxTokens: 500 })
+    expect(result.droppedRounds).toBeGreaterThan(0)
+    expect(result.messages[0]).toMatchObject({ content: '开场白问', pinned: 'begin_dialog' })
+    expect(result.messages[2]).toMatchObject({ pinned: 'summary' })
+    expect(String(result.messages[2]?.content)).toContain('长期记忆摘要')
+    expect(result.messages.at(-1)).toEqual(user('最新问题'))
+  })
+
+  it('高低水位批量压缩：跨过阈值后一次压到低水位（~65%），不每次只丢 1 轮', () => {
+    // 10 轮，每轮约 120 token，总计约 1200 token，maxTokens=1000 → 低水位 650，应一次丢多轮
+    const roundText = '十个中文字十个中文字'.repeat(10) // 100 汉字 ≈ 60 token/条，每轮 ~120 token
+    const messages: ModelMessage[] = []
+    for (let i = 0; i < 10; i++) {
+      messages.push(user(`问${i}:${roundText}`), assistant(`答${i}:${roundText}`))
+    }
+    const result = compactMessages(messages, { maxTokens: 1_000 })
+    // 如果只是压到 <= 1000 只会丢 2 轮；压到 65%（650）应丢 5 轮
+    expect(result.droppedRounds).toBeGreaterThanOrEqual(4)
+    expect(result.tokensAfter).toBeLessThanOrEqual(750)
+  })
 })

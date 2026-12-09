@@ -289,4 +289,15 @@ describe('插件工具默认关闭', () => {
     expect(run).not.toHaveBeenCalled()
     expect(await getToolSettings(ctx.db)).toEqual(previous)
   })
+
+  it('buildRegistry 对工具按来源与名称稳定排序，不因框架返回顺序变化击穿前缀缓存', async () => {
+    const a = descriptor('zebra', 'z')
+    const b = descriptor('alpha', 'a')
+    const first = await setup([a, b])
+    const second = await setup([b, a])
+    const names1 = (await first.registry()).list().map(t => t.definition.name)
+    const names2 = (await second.registry()).list().map(t => t.definition.name)
+    expect(names1).toEqual(names2)
+    expect(names1.indexOf('plugin.alpha.a')).toBeLessThan(names1.indexOf('plugin.zebra.z'))
+  })
 })

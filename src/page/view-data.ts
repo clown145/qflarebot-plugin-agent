@@ -128,6 +128,16 @@ function renderData() {
       { key: 'runs', num: true },
       { key: 'failed', num: true },
       { key: 'tool_calls', num: true },
+      {
+        key: 'input_tokens',
+        num: true,
+        render: (row) => {
+          const input = row.input_tokens ?? 0
+          const cached = row.cached_tokens ?? 0
+          if (!cached || !input) return String(input)
+          return input + ' (' + Math.round((cached / input) * 100) + '%)'
+        },
+      },
     ],
     '还没有统计数据',
   )

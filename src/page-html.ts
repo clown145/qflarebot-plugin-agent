@@ -163,7 +163,7 @@ export const PAGE_HTML_BODY = `
           <div class="setting-row">
             <div class="setting-text">
               <p class="setting-label">虚拟工作区</p>
-              <p class="setting-hint">模型可读写工作区文件。需要绑定 R2。</p>
+              <p class="setting-hint">模型可读写工作区文件。未绑 R2 时走 D1 轻量模式（≤8KB 文本），绑了 R2 支持大文件。</p>
             </div>
             <div class="setting-control">
               <button class="switch" data-flag="enable_vfs" role="switch" aria-checked="false" aria-label="虚拟工作区" type="button">
@@ -470,7 +470,7 @@ export const PAGE_HTML_BODY = `
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>日期</th><th class="num">对话</th><th class="num">失败</th><th class="num">工具调用</th></tr></thead>
+            <thead><tr><th>日期</th><th class="num">对话</th><th class="num">失败</th><th class="num">工具调用</th><th class="num">输入 / 缓存</th></tr></thead>
             <tbody id="stats"></tbody>
           </table>
         </div>

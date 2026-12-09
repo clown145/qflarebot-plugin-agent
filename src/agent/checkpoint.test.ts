@@ -30,7 +30,8 @@ describe('长任务分段执行', () => {
     let now = Date.now()
     vi.spyOn(Date, 'now').mockImplementation(() => now)
     const chat = vi.fn(async (_request: LLMChatRequest) => {
-      now += 10_000
+      // 模拟第 1 步耗时 17s：剩 7s 够跑完 schedule.create（5s + 1.5s），但不够再发起第 2 步模型调用（6s + 1.5s），应工具完成后让出。
+      now += 17_000
       return chat.mock.calls.length === 1
         ? result({
           text: '',
@@ -83,8 +84,89 @@ describe('长任务分段执行', () => {
     expect(await executeRun({ ...deps, agent: restarted, leaseId: next.leaseId }, next.runId!, nextMessage)).toMatchObject({ ok: true })
     const originalUser = chat.mock.calls[0]![0].messages.find(message => message.role === 'user')
     const replayedUser = chat.mock.calls[2]![0].messages.find(message => message.role === 'user')
-    expect(replayedUser).toEqual(originalUser)
-    expect(replayedUser?.content).not.toContain('/skill')
+    // 首次发送带临时 <active_skill>，回放时只保留原任务正文和原 <system_reminder>，不反复携带技能全文
+    expect(String(originalUser?.content)).toContain('<active_skill>')
+    expect(String(replayedUser?.content)).toContain('提醒我喝水')
+    expect(String(replayedUser?.content)).not.toContain('/skill')
+    expect(String(replayedUser?.content)).not.toContain('<active_skill>')
+  })
+
+  it('第 1 步快速完成（3s）后第 2 步按剩余预算收紧超时并内联跑完，不会无故挂起等 cron', async () => {
+    const store = createTestDb(); cleanup.push(() => store.close())
+    const { obj: agent } = makeObject()
+    let now = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const timeouts: Array<number | undefined> = []
+    const chat = vi.fn(async (request: LLMChatRequest) => {
+      timeouts.push(request.timeout_ms)
+      now += 3_000
+      return chat.mock.calls.length === 1
+        ? result({ text: '', tool_calls: [{ id: 't1', name: 'time.now', arguments: '{}' }] })
+        : result({ text: '现在是早上' })
+    })
+    const llm = llmWith(chat)
+    // 即使配置了最大超时 25_000 > 内联窗口 24_000，也必须按剩余时间收紧并内联跑完。
+    const config = { ...defaultConfig, request_timeout_ms: 25_000, enable_vfs: false }
+    const ctx = createMockContext<AgentConfig>(plugin, { config, db: store.db, services: { llm } })
+    const claimed = await agent.submit(message)
+    const reply = vi.fn(async () => true)
+    const outcome = await executeRun(
+      { ctx, config, logger, llm, agent, reply, leaseId: claimed.leaseId, deadline: now + 24_000, retryDelayMs: 0 },
+      claimed.runId!,
+      message,
+    )
+    expect(outcome).toMatchObject({ ok: true, replied: true })
+    expect(chat).toHaveBeenCalledTimes(2)
+    expect(timeouts[0]).toBeLessThanOrEqual(22_500)
+    expect(timeouts[1]).toBeLessThanOrEqual(19_500)
+    expect(reply).toHaveBeenCalledWith('现在是早上')
+  })
+
+  it('单步快速限流时在内联预算内原地重试一次，不强制让出到 cron', async () => {
+    let now = Date.now()
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    let calls = 0
+    const chat = vi.fn(async () => {
+      calls += 1
+      now += 1_000
+      if (calls === 1) throw Object.assign(new Error('429'), { code: 'rate_limit' })
+      return result({ text: '重试成功' })
+    })
+    const completed = await runAgentLoop({
+      llm: llmWith(chat),
+      registry: createToolRegistry([]),
+      logger,
+      model: 'chat',
+      messages: [{ role: 'user', content: '你好' }],
+      maxModelSteps: 3,
+      maxToolCalls: 3,
+      requestTimeoutMs: 20_000,
+      deadline: now + 24_000,
+      retry: { times: 1, delayMs: 0 },
+      toolContext: { db: { all: async () => [] } as never, logger, conversationId: 'g', actorId: 'u', actorRole: 'admin', scene: 'group', targetId: 'g', runId: 'r', stepId: 's', timezone: 'UTC' },
+    })
+    expect(completed.reply).toBe('重试成功')
+    expect(calls).toBe(2)
+  })
+
+  it('单步纯文本完成时只在调用前与终态各写一次检查点，且终态清空 messages 避免重复写大图', async () => {
+    const checkpoints: LoopCheckpoint[] = []
+    await runAgentLoop({
+      llm: llmWith(async () => result({ text: '收到' })),
+      registry: createToolRegistry([]),
+      logger,
+      model: 'chat',
+      messages: [{ role: 'system', content: 'sys' }, { role: 'user', content: '你好' }],
+      maxModelSteps: 3,
+      maxToolCalls: 3,
+      requestTimeoutMs: 20_000,
+      onCheckpoint: async state => { checkpoints.push(structuredClone(state)) },
+      toolContext: { db: { all: async () => [] } as never, logger, conversationId: 'g', actorId: 'u', actorRole: 'admin', scene: 'group', targetId: 'g', runId: 'r', stepId: 's', timezone: 'UTC' },
+    })
+    expect(checkpoints).toHaveLength(2)
+    expect(checkpoints[0]!.messages).toHaveLength(2)
+    expect(checkpoints[1]!.result?.reply).toBe('收到')
+    expect(checkpoints[1]!.messages).toEqual([])
   })
 
   it('租约接管后旧执行者不能续租、保存进度或提交历史', async () => {

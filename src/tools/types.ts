@@ -117,6 +117,8 @@ export interface ToolExecutionContext {
   timezone: string
   /** 允许执行 dangerous 工具（用户已确认过） */
   allowDangerous?: boolean
+  /** 允许执行指定的 dangerous 工具名列表（比全局 allowDangerous 更收敛） */
+  allowedDangerousTools?: readonly string[]
 }
 
 export type ToolResultStatus =

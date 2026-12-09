@@ -59,7 +59,16 @@ export interface AgentStub {
   ownsLease?(runId: string, leaseId: string): Promise<boolean>
   release(
     runId: string,
-    result: { ok: boolean; error?: string; history?: HistoryRow[]; claimNext?: boolean; leaseId?: string },
+    result: {
+      ok: boolean
+      error?: string
+      history?: HistoryRow[]
+      claimNext?: boolean
+      leaseId?: string
+      discardedThrough?: string
+      summaryStage?: SummaryInput[]
+      pendingConfirmation?: { userId: string; expiresAt: number; tools?: string[] }
+    },
   ): Promise<NextRun>
   retryLater(runId: string, reason: string): Promise<NextRun>
   /** 登记待摘要的轮次（`summary` 模式用；其他模式不调） */
@@ -156,15 +165,16 @@ async function runLoopOnce(input: {
 }): Promise<LoopResult> {
   const { ctx, logger, config, llm, agent, message, runId } = input
 
-  const history = input.checkpoint ? [] : await agent.history(config.history_limit, config.context_compression === 'summary')
+  const hasCheckpointMessages = Boolean(input.checkpoint?.messages)
+  const history = hasCheckpointMessages ? [] : await agent.history(config.history_limit, config.context_compression === 'summary')
   // 摘要只在 summary 模式下读；读失败退回「没有摘要」——
   // 压缩仍然由 truncate 兜底，不该因为一次 DO 抖动就中断整轮对话
   const summary =
-    !input.checkpoint && config.context_compression === 'summary'
+    !hasCheckpointMessages && config.context_compression === 'summary'
       ? await (agent.summary?.() ?? Promise.resolve(null)).catch(() => null)
       : null
   const model = input.checkpoint?.model ?? config.model
-  const modelInfo = await safeResolveModel(llm, model, logger)
+  const modelInfo = hasCheckpointMessages ? null : await safeResolveModel(llm, model, logger)
 
   // 人格：会话绑定 > 配置默认人格 > system_prompt。读失败不该让整轮对话失败
   // （绑定表是 D1，抖动时退回 system_prompt 即可）
@@ -207,7 +217,7 @@ async function runLoopOnce(input: {
   let skillCatalog: SkillCatalogItem[] = []
   let activeSkill: LoadedSkill | undefined
   let effectiveMessage = message
-  if (config.enable_skills) {
+  if (!hasCheckpointMessages && config.enable_skills) {
     skillCatalog = await listSkills(ctx.db).catch(() => [])
 
     // 人格的可见技能白名单（AstrBot Persona.skills）。
@@ -260,9 +270,9 @@ async function runLoopOnce(input: {
   // 否则配了人格之后模型就丢失回复约定、也不知道有工具了。
   // 其他插件注册的提示词片段。读失败不该中断对话——这是增强，不是必需品。
   // 注意它属于 system 的**稳定部分**：只要插件不改片段，前缀缓存就命中。
-  const fragmentBlock = buildFragmentBlock(
-    await listActiveFragments(ctx.db).catch(() => []),
-  )
+  const fragmentBlock = hasCheckpointMessages
+    ? undefined
+    : buildFragmentBlock(await listActiveFragments(ctx.db).catch(() => []))
 
   const messages = input.checkpoint?.messages ?? buildMessages(effectiveMessage, history, {
     systemPrompt: config.system_prompt,
@@ -338,7 +348,10 @@ async function runLoopOnce(input: {
       runId,
       stepId: `step-${runId}`,
       timezone: config.timezone,
-      allowDangerous: input.allowDangerous,
+      allowDangerous: input.allowDangerous || message.allowDangerous,
+      ...(message.allowedDangerousTools?.length
+        ? { allowedDangerousTools: message.allowedDangerousTools }
+        : {}),
       onAudit: config.enable_audit
         ? async (entry) => {
             await recordToolAudit(ctx.db, {
@@ -487,12 +500,27 @@ export async function executeRun(
     isCancelled: () => isRunCancelled(agent, runId, deps.leaseId),
     logger,
   })
-  const finish = (result: { ok: boolean; error?: string; history?: HistoryRow[] }) =>
+  const finish = (result: {
+    ok: boolean
+    error?: string
+    history?: HistoryRow[]
+    discardedThrough?: string
+    summaryStage?: SummaryInput[]
+    pendingConfirmation?: { userId: string; expiresAt: number; tools?: string[] }
+  }) =>
     agent.release(runId, { ...result, leaseId: deps.leaseId, claimNext: deps.shouldClaimNext?.() ?? true })
   const finishCancelled = async (): Promise<RunOutcome> => {
     stopWatcher()
     logger.info('run 已被用户取消，停止回复与写历史', { conversation: message.conversation })
     const next = await finish({ ok: false, error: '用户取消了这轮回答' }).catch(() => undefined)
+    if (checkpoint && (checkpoint.usage.inputTokens > 0 || checkpoint.usage.outputTokens > 0 || checkpoint.usedToolCalls > 0)) {
+      await bumpDailyStats(ctx.db, dayKey(config.timezone), {
+        toolCalls: checkpoint.usedToolCalls,
+        inputTokens: checkpoint.usage.inputTokens,
+        cachedTokens: checkpoint.usage.cachedTokens ?? 0,
+        outputTokens: checkpoint.usage.outputTokens,
+      }).catch(() => {})
+    }
     return { ok: false, retryable: false, replied: false, ...(next ? { next } : {}) }
   }
 
@@ -522,7 +550,7 @@ export async function executeRun(
       onCheckpoint: saveCheckpoint,
       deadline: deps.deadline,
       leaseId: deps.leaseId,
-      allowDangerous: deps.allowDangerous,
+      allowDangerous: deps.allowDangerous || message.allowDangerous,
       signal: controller.signal,
       retry: { times: 1, delayMs: deps.retryDelayMs ?? RETRY_DELAY_MS },
     })
@@ -554,11 +582,17 @@ export async function executeRun(
     // 出站也要过一遍内容安全（对标 AstrBot 的 ResultDecorateStage）：
     // 只查入站不够——模型可能把用户诱导出的敏感内容再复述一遍，
     // 而那才是真正发到群里的东西。
-    if (!delivery.text && !result.repliedByTool && result.reply?.trim()) {
+    //
+    // 在 delivery.text 判定之外计算 filterOutbound：即使 Worker 在记下
+    // delivery.text = true 之后、release 之前中断并恢复，outboundBlocked 仍保持一致，
+    // 不会把未过滤的敏感原文写进历史。
+    const trimmedReply = !result.repliedByTool ? (result.reply?.trim() ?? '') : ''
+    const outbound = trimmedReply ? filterOutbound(trimmedReply, config) : null
+    const outboundBlocked = outbound?.blocked === true
+    if (!delivery.text && outbound) {
       delivery.text = true
       if (checkpoint) await saveCheckpoint(checkpoint)
       await checkCancelled()
-      const outbound = filterOutbound(result.reply.trim(), config)
       if (outbound.blocked) {
         logger.warn('出站内容命中安全关键词，已拦截', { conversation: message.conversation })
         replied = await reply(BLOCKED_REPLY).catch(() => false)
@@ -569,9 +603,10 @@ export async function executeRun(
 
     // 5. 写历史。
     //
-    // 只写真正产生过的内容：assistant 那一行要有文本才写。工具已经把消息发出去时
-    // `result.reply` 是空的，硬写一条空的 assistant 行会让模型下次看到「自己说了空话」，
-    // 也会白白占掉 history_limit 的名额。
+    // - 被出站安全拦截时绝不把原始敏感回复写进历史，只记录拦截提示；
+    // - 工具已直接回复/发图（repliedByTool）时不把未发给用户的模型文本冒充成回复，
+    //   仅在确有工具调用或媒体产出时留一条简短记录以保留 toolTraces；
+    // - 不保存跨轮 reasoning：思维链只在同轮工具循环内回填，跨轮保留既膨胀上下文又误触压缩。
     const now = Date.now()
     const historyRows: HistoryRow[] = [
       {
@@ -586,42 +621,55 @@ export async function executeRun(
         createdAt: now,
       },
     ]
-    if (result.reply?.trim()) {
+    const assistantContent = outboundBlocked
+      ? BLOCKED_REPLY
+      : result.repliedByTool
+        ? (result.toolTraces.length || result.outbound.length ? '（已通过工具直接回复）' : '')
+        : (result.reply?.trim() ?? '')
+    if (assistantContent) {
       historyRows.push({
         role: 'assistant',
-        content: result.reply.trim(),
-        ...(result.reasoning !== undefined ? { reasoning: result.reasoning } : {}),
+        content: assistantContent,
         // 把本轮调过的工具写进历史，模型下一轮才能看到「我上次查过什么」。
-        // 以前这里是硬编码 null，导致 context.ts 承诺的「历史回放 toolCalls」
-        // 分支在真实数据上永远走不到，模型会重复调同一个工具。
         toolCallsJson: result.toolTraces.length ? JSON.stringify(result.toolTraces) : null,
         createdAt: now + 1,
       })
     }
     await checkCancelled()
 
-    // 5b. summary 模式：把这次压缩丢掉的内容登记进 DO，等 cron 生成摘要。
-    //
-    // **不在这里生成摘要**：生成要调一次模型，而 executeRun 跑在事件处理器的
-    // 30 秒预算里（群聊被动回复窗口也就 5 分钟）。一次摘要调用几百毫秒到几十秒，
-    // 插在这里很可能让用户什么都收不到。cron 没有事件预算，是更合适的位置。
-    //
-    // 登记失败不能影响这一轮对话：摘要只是增强，truncate 仍然保底。
-    if (config.context_compression === 'summary' && result.droppedForSummary.length > 0) {
-      await agent
-        .stageSummary(result.droppedForSummary.filter(message => message.id), result.droppedForSummary.length, { runId, leaseId: deps.leaseId })
-        .catch((error: unknown) => {
-          logger.warn('登记待摘要内容失败，本轮不影响', { error: String(error) })
-        })
-    }
+    // 5b. summary 模式的待摘要条目与 discardedThrough 随 finish() 放入同一个 DO 事务，
+    // 避免 stageSummary 失败但锚点已推进导致被裁历史静默丢失。
+    const summaryStage =
+      config.context_compression === 'summary' && result.droppedForSummary.length > 0
+        ? result.droppedForSummary.filter(item => item.id)
+        : []
 
-    const next = await finish({ ok: true, history: historyRows })
+    const pendingTools =
+      message.userId && message.userId !== 'scheduler'
+        ? [
+            ...new Set(
+              result.toolTraces
+                .filter(trace => trace.status === 'needs_confirmation')
+                .map(trace => trace.name),
+            ),
+          ]
+        : []
+    const next = await finish({
+      ok: true,
+      history: historyRows,
+      ...(summaryStage.length ? { summaryStage } : {}),
+      ...(result.discardedThrough ? { discardedThrough: result.discardedThrough } : {}),
+      ...(pendingTools.length
+        ? { pendingConfirmation: { userId: message.userId, expiresAt: now + 120_000, tools: pendingTools } }
+        : {}),
+    })
 
     // 6. 统计（一天一行，不随消息数线性增长）
     await bumpDailyStats(ctx.db, dayKey(config.timezone), {
       runs: 1,
       toolCalls: result.toolCalls,
       inputTokens: result.usage.inputTokens,
+      cachedTokens: result.usage.cachedTokens,
       outputTokens: result.usage.outputTokens,
     }).catch(() => {
       /* 统计失败不影响主流程 */
@@ -632,6 +680,10 @@ export async function executeRun(
       steps: result.steps,
       toolCalls: result.toolCalls,
       replied,
+      inputTokens: result.usage.inputTokens,
+      cachedTokens: result.usage.cachedTokens,
+      outputTokens: result.usage.outputTokens,
+      contextTokens: result.contextTokens,
     })
 
     return { ok: true, retryable: false, replied, next }
@@ -676,7 +728,14 @@ export async function executeRun(
     // 单次模型调用已经重试过；重新入队会丢失 loop 状态并重做已成功的工具。
     // 错误也必须交接 release 认领的下一条，否则会留下没有执行者的 running 锁。
     const next = await finish({ ok: false, error: described.text })
-    await bumpDailyStats(ctx.db, dayKey(config.timezone), { runs: 1, failed: 1 }).catch(() => {})
+    await bumpDailyStats(ctx.db, dayKey(config.timezone), {
+      runs: 1,
+      failed: 1,
+      toolCalls: checkpoint?.usedToolCalls ?? 0,
+      inputTokens: checkpoint?.usage.inputTokens ?? 0,
+      cachedTokens: checkpoint?.usage.cachedTokens ?? 0,
+      outputTokens: checkpoint?.usage.outputTokens ?? 0,
+    }).catch(() => {})
     return { ok: false, retryable: false, replied, next }
   } finally {
     // 成功路径也要停：否则轮询定时器会活过这次请求，
@@ -790,11 +849,18 @@ export async function buildRegistry(
   // 顺序：先减全局关掉的，再按人格白名单收窄。两者都是「减少」，
   // 所以顺序不影响结果，但按「运维 → 角色」读起来更顺。
   const allowed = allowedTools === undefined ? tools : filterAllowedTools(tools, allowedTools)
-  const enabled = allowed.filter(tool => {
-    // 管理目录保留停用项，运行时才收窄。
-    if (invocation === undefined && disabledTools.size === 0) return true
-    return !isToolDisabled(tool, disabledTools, enabledTools)
-  })
+  const enabled = allowed
+    .filter(tool => {
+      // 管理目录保留停用项，运行时才收窄。
+      if (invocation === undefined && disabledTools.size === 0) return true
+      return !isToolDisabled(tool, disabledTools, enabledTools)
+    })
+    // 按来源与名字稳定排序：tools 位于提示词前缀缓存的最前端，顺序抖动会击穿全部缓存。
+    .sort((left, right) =>
+      `${left.source.type}:${left.definition.name}`.localeCompare(
+        `${right.source.type}:${right.definition.name}`,
+      ),
+    )
 
   return createToolRegistry(enabled)
 }
@@ -869,7 +935,7 @@ function filterOutbound(
 }
 
 /** 按配置时区算日期键，用于按天统计 */
-function dayKey(timezone: string): string {
+export function dayKey(timezone: string): string {
   try {
     return new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date())
   } catch {

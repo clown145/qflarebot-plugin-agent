@@ -91,6 +91,10 @@ export function buildMessages(
   history: HistoryRow[],
   options: ContextOptions,
 ): ModelMessage[] {
+  // 技能目录属于跨轮稳定内容，合并进唯一的开头 system 消息：
+  // 1. 避免在 beginDialogs 之后出现中间 system 消息（部分 provider 直接 400）；
+  // 2. 避免压缩时按 role==='system' 提取导致消息重排、击穿前缀缓存。
+  const catalogPrompt = buildSkillCatalogPrompt(options.skillCatalog ?? [])
   const messages: ModelMessage[] = [
     {
       role: 'system',
@@ -99,26 +103,17 @@ export function buildMessages(
         options.toolNames,
         options.personaPrompt,
         options.pluginPrompts,
+        catalogPrompt,
       ),
     },
   ]
 
-  // 开场对话：插在历史最前，每轮都带（锚定说话风格，不属于会话记忆）
+  // 开场对话：插在历史最前，每轮都带（锚定说话风格，不属于会话记忆），标记 pinned 防压缩误丢
   for (const turn of options.beginDialogs ?? []) {
-    messages.push({ role: turn.role, content: turn.content })
+    messages.push({ role: turn.role, content: turn.content, pinned: 'begin_dialog' })
   }
 
-  // 技能：目录每轮都带，正文只在激活时带。**分开注入就是这一整套设计的意义所在** ——
-  // 目录是固定的小开销（≤40 行），正文是「用到才付」的大开销。
-  // 顺序上目录在前、正文在后（先知道有哪些，再展开具体这个）。
-  const catalogPrompt = buildSkillCatalogPrompt(options.skillCatalog ?? [])
-  if (catalogPrompt) messages.push({ role: 'system', content: catalogPrompt })
-  if (options.activeSkill) {
-    messages.push({ role: 'system', content: buildActiveSkillPrompt(options.activeSkill) })
-  }
-
-  // 会话摘要：放在历史之前。它覆盖的是已经被压缩掉的更早内容，
-  // 所以顺序是「摘要（更早）→ 真实历史（更近）→ 本轮消息」。
+  // 会话摘要：放在历史之前、开场白之后。标记 pinned 防压缩时被当最老轮次优先丢掉。
   if (options.summary) {
     messages.push(...summaryMessages(options.summary))
   }
@@ -129,17 +124,16 @@ export function buildMessages(
     messages.push({ ...toModelMessage(row, options), ...(row.id ? { historyId: row.id } : {}) })
   }
 
-  // 本轮的动态上下文（时间/会话/说话人）附在**这条 user 消息**上，
-  // 而不是塞进 system —— 理由见 buildSystemReminder 的注释（缓存）。
-  messages.push(buildUserMessage(message, options))
+  // 本轮的动态上下文（时间/会话/说话人）与临时激活的技能正文都附在**本轮 user 消息**上，
+  // 放在全部历史之后：激活 `/skill` 时不会改写 system 或历史前缀，历史缓存照常命中。
+  const activeSkillPrompt = options.activeSkill
+    ? buildActiveSkillPrompt(options.activeSkill)
+    : undefined
+  messages.push(buildUserMessage(message, options, activeSkillPrompt))
 
   // 兜底修一次配对：历史里可能出现「有 assistant.toolCalls 但工具结果没存下来」
-  // （目前 run.ts 只存纯文本，不会产生这种数据；但一旦开始存 toolCalls，
-  // 或某个 run 在写历史前被掐断，就会出现半截序列）。
-  // 发出去之前保证合法，比让 provider 400 便宜得多。
-  //
-  // 注意：**本轮用户消息不能因为 fixMessages 被挪走**——它一定在最后，
-  // 而 fixMessages 只调整 system 后的顺序，不会动尾部。
+  // 或历史头部截出孤立 assistant。fixMessages 保留开头的 system + pinned 前缀，
+  // 只清理未固定历史里的孤立消息，不动尾部本轮消息。
   return fixMessages(messages)
 }
 
@@ -186,6 +180,7 @@ function buildSystemPrompt(
   toolNames: string[] = [],
   personaPrompt?: string,
   pluginPrompts: string[] = [],
+  skillCatalogPrompt?: string,
 ): string {
   const base = configured?.trim() || DEFAULT_SYSTEM_PROMPT
 
@@ -197,6 +192,8 @@ function buildSystemPrompt(
     toolNames.length ? `\n${TOOL_USE_GUIDE}` : '',
     // 其他插件插的片段：放在最后，属于稳定内容（只要插件不改就命中缓存）
     ...pluginPrompts.map((block) => `\n${block}`),
+    // 技能目录同样属于跨轮稳定内容，合并进唯一的开头 system 消息
+    skillCatalogPrompt ? `\n${skillCatalogPrompt}` : '',
     '\n回复要求：不要输出思考过程。',
   ].join('')
 }
@@ -275,25 +272,31 @@ function buildUserMessage(
     'text' | 'quotedText' | 'attachments' | 'userId' | 'userName' | 'receivedAt' | 'scene'
   >,
   options: ContextOptions,
+  activeSkillPrompt?: string,
 ): ModelMessage {
+  const reminder = buildSystemReminder(message, options.timezone, {
+    senderId: options.exposeSenderId ?? false,
+    datetime: options.exposeDatetime ?? false,
+  })
+  const prefix = activeSkillPrompt
+    ? [reminder, `<active_skill>\n${activeSkillPrompt}\n</active_skill>`].filter(Boolean).join('\n\n')
+    : reminder
   return {
     role: 'user',
     content: withReminder(
       buildUserContent(message, options.supportsVision),
-      buildSystemReminder(message, options.timezone, {
-        senderId: options.exposeSenderId ?? false,
-        datetime: options.exposeDatetime ?? false,
-      }),
+      prefix,
     ),
   }
 }
 
 function toModelMessage(row: HistoryRow, options: ContextOptions): ModelMessage {
   if (row.role === 'assistant') {
-    const thinking = row.reasoning !== undefined ? { reasoning: row.reasoning } : {}
+    // 跨轮历史不回放旧的 reasoning：推理模型的思维链只应在同轮工具调用步骤内回传，
+    // 跨轮回放既膨胀输入 token 与 DO 存储，也会导致过早触发上下文压缩并击穿缓存。
     const traces = parseToolTraces(row.toolCallsJson)
     if (traces.length === 0) {
-      return { role: 'assistant', content: row.content, ...thinking }
+      return { role: 'assistant', content: row.content }
     }
     // 历史里的工具调用回放成**正文的一部分**，而不是真正的 tool_calls/tool 消息对。
     //
@@ -308,7 +311,6 @@ function toModelMessage(row: HistoryRow, options: ContextOptions): ModelMessage 
     return {
       role: 'assistant',
       content: `${row.content}\n\n（上一轮调用过的工具：\n${lines.join('\n')}）`,
-      ...thinking,
     }
   }
   if (row.input) {
@@ -419,9 +421,13 @@ function withReminder(content: ModelContent, reminder: string): ModelContent {
  */
 function neutralizeReminderTags(text: string): string {
   if (!text.includes('<') && !text.includes('>')) return text
-  return text.replace(/<(\/?)\s*system_reminder\s*>/gi, (_match, slash: string) =>
-    slash ? '＜/system_reminder＞' : '＜system_reminder＞',
-  )
+  return text
+    .replace(/<(\/?)\s*system_reminder\s*>/gi, (_match, slash: string) =>
+      slash ? '＜/system_reminder＞' : '＜system_reminder＞',
+    )
+    .replace(/<(\/?)\s*active_skill\s*>/gi, (_match, slash: string) =>
+      slash ? '＜/active_skill＞' : '＜active_skill＞',
+    )
 }
 
 /** 多模态内容里只动 text 片段，图片片段原样保留 */

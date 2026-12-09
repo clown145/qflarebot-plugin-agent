@@ -72,6 +72,8 @@ export const COLUMN_MIGRATIONS: readonly ColumnMigration[] = [
   { table: 'tool_settings', column: 'config_json', definition: `TEXT NOT NULL DEFAULT '{}'` },
   // 插件工具改为显式开启；旧记录不凭 enabled 缺省值推断授权。
   { table: 'tool_settings', column: 'enabled_json', definition: `TEXT NOT NULL DEFAULT '[]'` },
+  // 统计前缀缓存命中的输入 token，便于排查实际缓存命中率。
+  { table: 'daily_stats', column: 'cached_tokens', definition: 'INTEGER NOT NULL DEFAULT 0' },
 ]
 
 /** 补列结果。测试与日志用 */

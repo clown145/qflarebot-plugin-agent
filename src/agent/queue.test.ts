@@ -112,7 +112,7 @@ describe('执行流与 DO 队列的衔接', () => {
     { reasoning: '', withTool: false },
     { reasoning: '最终回答的推理', withTool: true },
     { reasoning: '', withTool: true },
-  ])('后续用户轮次保留历史回答的 reasoning：%j', async ({ reasoning, withTool }) => {
+  ])('同轮工具步骤保留 reasoning，跨轮历史不再回放过期 reasoning：%j', async ({ reasoning, withTool }) => {
     let calls = 0
     const s = setup(async () => {
       if (++calls === 1 && withTool) {
@@ -124,10 +124,15 @@ describe('执行流与 DO 队列的衔接', () => {
       return result('回答', { reasoning })
     }, { enable_tools: true })
     await s.ask('第一轮')
-    expect((await s.agent.history(20)).find((item) => item.role === 'assistant')?.reasoning).toBe(reasoning)
+    if (withTool) {
+      // 同轮第 2 步工具回填仍保留第 1 步的 reasoning
+      const step2 = vi.mocked(s.llm.chat).mock.calls[1]![0]
+      expect(step2.messages.find((item) => item.role === 'assistant')?.reasoning).toBe('先查询时间')
+    }
+    expect((await s.agent.history(20)).find((item) => item.role === 'assistant')?.reasoning).toBeUndefined()
     await s.ask('第二轮')
     const request = vi.mocked(s.llm.chat).mock.calls.at(-1)![0]
-    expect(request.messages.find((item) => item.role === 'assistant')?.reasoning).toBe(reasoning)
+    expect(request.messages.find((item) => item.role === 'assistant')?.reasoning).toBeUndefined()
     expect(request.tools?.length).toBeGreaterThan(0)
   })
 

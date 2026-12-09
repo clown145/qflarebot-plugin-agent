@@ -14,7 +14,11 @@ import { validateFetchUrl } from './http/url-safety.js'
 const MAX_BODY_BYTES = 1024 * 1024
 /** 回给模型的字符上限（不是字节）。与 web.fetch_page 保持一致 */
 const MAX_BODY_CHARS = 20_000
+/** binary 模式回给模型的原始字节上限（15 KB → 20,000 base64 字符），避免 1MB 二进制撑爆上下文 */
+const MAX_BINARY_BYTES = 15_000
 const MAX_REDIRECTS = 3
+/** 略短于 definition.timeoutMs（15s），让底层 fetch 在超时或 /stop 时主动断开连接 */
+const FETCH_TIMEOUT_MS = 14_000
 
 interface HttpRequestInput {
   url: string
@@ -84,22 +88,41 @@ export function createHttpTool(): RegisteredTool {
             headers: parsed.headers,
             ...(parsed.body && method !== 'GET' && method !== 'HEAD' ? { body: parsed.body } : {}),
             redirect: 'manual',
+            signal: fetchSignal(context.signal, FETCH_TIMEOUT_MS),
           })
         } catch (error) {
-          return fail('network', error instanceof Error ? error.message : String(error))
+          if (context.signal?.aborted) {
+            return {
+              status: 'cancelled',
+              error: { code: 'cancelled', message: '请求已取消', retryable: false },
+            }
+          }
+          const timedOut = error instanceof Error && error.name === 'TimeoutError'
+          return fail(
+            timedOut ? 'timeout' : 'network',
+            error instanceof Error ? error.message : String(error),
+          )
         }
 
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get('location')
+          // Workers 下未消费/未取消的响应体会占住并发子请求连接
+          await response.body?.cancel().catch(() => {})
           if (!location) return fail('bad_response', '重定向没有 Location 头')
-          current = new URL(location, current).toString()
+          try {
+            current = new URL(location, current).toString()
+          } catch {
+            return fail('bad_response', '重定向 Location 地址无效')
+          }
           continue
         }
 
-        const { bytes, truncated } = await readCapped(response)
-        // 结果要回到模型上下文里，而 plugin-llm 的请求体上限是 256 KB：
-        // 1 MB 的正文塞进去会让下一条消息直接 bad_request，还会白烧 token。
-        // 按字符截断（与 web.fetch_page 的 20k 一致），二进制走 base64 不截（调用方要完整字节）。
+        const { bytes, truncated } = await readCapped(
+          response,
+          parsed.binary ? MAX_BINARY_BYTES : MAX_BODY_BYTES,
+        )
+        // 结果要回到模型上下文里，文本模式按 20k 字符截断；binary 模式同样限 15KB 原始字节
+        // （编码后 20k base64 字符），防止 1MB 二进制塞进模型上下文白烧几十万 token。
         //
         // **binary 模式必须直接用原始字节做 base64**：先 `TextDecoder().decode()`
         // 再 encode 回来是有损的——非 UTF-8 字节会被替换成 U+FFFD（EF BF BD），
@@ -130,7 +153,10 @@ export function createHttpTool(): RegisteredTool {
  * **返回原始字节而不是字符串**：binary 模式要拿它直接做 base64，
  * 中间过一次 `TextDecoder` 会破坏非 UTF-8 字节（见调用处注释）。
  */
-async function readCapped(response: Response): Promise<{ bytes: Uint8Array; truncated: boolean }> {
+async function readCapped(
+  response: Response,
+  maxBytes = MAX_BODY_BYTES,
+): Promise<{ bytes: Uint8Array; truncated: boolean }> {
   const reader = response.body?.getReader()
   if (!reader) return { bytes: new Uint8Array(0), truncated: false }
 
@@ -143,8 +169,8 @@ async function readCapped(response: Response): Promise<{ bytes: Uint8Array; trun
     if (done) break
     if (!value) continue
     total += value.byteLength
-    if (total > MAX_BODY_BYTES) {
-      chunks.push(value.slice(0, Math.max(0, value.byteLength - (total - MAX_BODY_BYTES))))
+    if (total > maxBytes) {
+      chunks.push(value.slice(0, Math.max(0, value.byteLength - (total - maxBytes))))
       truncated = true
       await reader.cancel()
       break
@@ -177,6 +203,15 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+function fetchSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  if (!signal) return timeout
+  return typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, timeout]) : signal
+}
+
 function fail(code: string, message: string): ToolResult {
-  return { status: 'failed', error: { code, message, retryable: code === 'network' } }
+  return {
+    status: 'failed',
+    error: { code, message, retryable: code === 'network' || code === 'timeout' },
+  }
 }

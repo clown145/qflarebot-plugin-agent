@@ -60,10 +60,17 @@ export function createSettingsRoutes(): Route<AgentConfig>[] {
             return Response.json({ ok: false, error: 'patch 必须是对象' }, { status: 400 })
           }
           for (const [key, value] of Object.entries(body.patch as Record<string, unknown>)) {
+            if (value === null) {
+              if (!(key in config) && key !== 'personas') {
+                return Response.json({ ok: false, error: `未知配置项：${key}` }, { status: 400 })
+              }
+              // null = 清除该项覆盖
+              patch[key as keyof AgentConfig] = undefined
+              continue
+            }
             const invalid = validateConfigField(key, value, ctx, config)
             if (invalid) return Response.json({ ok: false, error: invalid }, { status: 400 })
-            // null = 清除该项覆盖
-            patch[key as keyof AgentConfig] = (value === null ? undefined : value) as never
+            patch[key as keyof AgentConfig] = value as never
           }
         }
 
@@ -112,8 +119,8 @@ export function createSettingsRoutes(): Route<AgentConfig>[] {
       path: '/api/test',
       auth: 'admin',
       handler: async ({ ctx }) => {
-        const llm = ctx.service<LLMService>('llm')
         try {
+          const llm = ctx.service<LLMService>('llm')
           const config = await resolveConfig(ctx)
           const result = await llm.ping({ alias: config.model })
           return Response.json({

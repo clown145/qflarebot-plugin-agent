@@ -59,7 +59,7 @@ export function createPageRoutesPage(): Route<AgentConfig>[] {
         const [stats, schedules, audits, bindings, toolSettings, skillList] = await Promise.all([
           listDailyStats(ctx.db, 14).catch(() => []),
           listAllSchedules(ctx.db, 50).catch(() => []),
-          ctx.config.enable_audit ? listToolAudit(ctx.db, 30).catch(() => []) : Promise.resolve([]),
+          config.enable_audit ? listToolAudit(ctx.db, 30).catch(() => []) : Promise.resolve([]),
           listPersonaBindings(ctx.db, 50).catch(() => []),
           getToolSettings(ctx.db).catch(() => ({
             disabled: [] as string[], enabled: [] as string[], config: {},
@@ -93,7 +93,7 @@ export function createPageRoutesPage(): Route<AgentConfig>[] {
           bindings: bindings.map((row) => ({
             conversation: row.conversation,
             persona: row.persona,
-            updatedAtLocal: formatLocal(row.updated_at, ctx.config.timezone),
+            updatedAtLocal: formatLocal(row.updated_at, config.timezone),
           })),
           stats,
           schedules: schedules.map((row) => ({
@@ -101,7 +101,7 @@ export function createPageRoutesPage(): Route<AgentConfig>[] {
             conversation: row.conversation,
             prompt: row.prompt,
             dueAt: row.due_at,
-            dueAtLocal: formatLocal(row.due_at, ctx.config.timezone),
+            dueAtLocal: formatLocal(row.due_at, config.timezone),
             repeatSeconds: row.repeat_seconds,
           })),
           audits: audits.map((row) => ({
@@ -111,7 +111,7 @@ export function createPageRoutesPage(): Route<AgentConfig>[] {
             status: row.status,
             durationMs: row.duration_ms,
             createdAt: row.created_at,
-            createdAtLocal: formatLocal(row.created_at, ctx.config.timezone),
+            createdAtLocal: formatLocal(row.created_at, config.timezone),
           })),
           // 工具栏：完整清单 + 哪些被关掉
           tools: {

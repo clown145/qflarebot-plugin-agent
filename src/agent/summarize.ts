@@ -51,8 +51,10 @@ export async function summarizeForConversation(input: {
   logger: Logger
   /** 已有摘要：新摘要要把它一起带上，否则更早的内容会被覆盖掉 */
   existing: StoredSummary | null
+  /** 摘要模型调用的用量上报，避免 cron 摘要消耗在 /stats 里隐身 */
+  onUsage?: (usage: { inputTokens: number; outputTokens: number; cachedTokens: number }) => Promise<void>
 }): Promise<boolean> {
-  const { store, llm, model, logger } = input
+  const { store, llm, model, logger, onUsage } = input
 
   const pending = await store.takePendingSummary()
   if (!pending || pending.messages.length === 0) return false
@@ -76,6 +78,14 @@ export async function summarizeForConversation(input: {
       // 摘要要稳定、不要创意：低温度减少「模型自己发挥」带来的失真
       temperature: 0,
     })
+
+    if (onUsage && response.usage) {
+      await onUsage({
+        inputTokens: response.usage.inputTokens ?? 0,
+        outputTokens: response.usage.outputTokens ?? 0,
+        cachedTokens: response.usage.cachedTokens ?? 0,
+      }).catch(() => undefined)
+    }
 
     const content = response.content?.trim() ?? ''
     if (!content) {

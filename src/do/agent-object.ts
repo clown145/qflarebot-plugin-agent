@@ -165,21 +165,42 @@ export class Agent extends PluginDurableObject {
         if (limited) return limited
       }
 
+      // 检查上一轮是否留有同用户的危险工具待确认窗口（2 分钟内、单次消费）
+      let inbound = message
+      const pendingConfirm = await storage.get<{
+        userId: string
+        expiresAt: number
+        tools?: string[]
+      }>('confirm:dangerous')
+      if (pendingConfirm) {
+        if (pendingConfirm.expiresAt <= now) {
+          await storage.delete('confirm:dangerous')
+        } else if (pendingConfirm.userId === message.userId) {
+          await storage.delete('confirm:dangerous')
+          if (isExplicitConfirmation(message.text)) {
+            inbound = pendingConfirm.tools?.length
+              ? { ...message, allowedDangerousTools: pendingConfirm.tools }
+              : { ...message, allowDangerous: true }
+          }
+        }
+      }
+
       const runId = crypto.randomUUID()
 
+      const serialized = JSON.stringify(inbound)
       const run: RunRecord = {
         id: runId,
-        conversation: message.conversation,
+        conversation: inbound.conversation,
         status: 'pending',
         attempts: 0,
         createdAt: now,
         updatedAt: now,
-        inputJson: JSON.stringify(message).length <= 16_384 ? JSON.stringify(message) : '',
+        inputJson: serialized.length <= 16_384 ? serialized : '',
         steps: 0,
       }
 
       if (!run.inputJson) {
-        await writeValue(storage, `input:${runId}`, message)
+        await writeValue(storage, `input:${runId}`, inbound)
       }
       await storage.put(`run:${runId}`, run)
       await storage.put(queueKey(await nextSequence(storage), runId), runId)
@@ -317,7 +338,19 @@ export class Agent extends PluginDurableObject {
    */
   async release(
     runId: string,
-    result: { ok: boolean; error?: string; history?: HistoryRow[]; claimNext?: boolean; leaseId?: string },
+    result: {
+      ok: boolean
+      error?: string
+      history?: HistoryRow[]
+      claimNext?: boolean
+      leaseId?: string
+      /** 本轮上下文压缩丢弃到的最后一条历史键，持久化后下几轮沿用同一前缀锚点 */
+      discardedThrough?: string
+      /** summary 模式下本轮压缩丢弃的历史条目，与历史写入/锚点推进同事务登记 */
+      summaryStage?: SummaryInput[]
+      /** 本轮若触发危险工具二次确认，登记短时单次确认窗口（按工具名收敛） */
+      pendingConfirmation?: { userId: string; expiresAt: number; tools?: string[] }
+    },
   ): Promise<AcquireResult> {
     return this.ctx.storage.transaction(async storage => {
       const now = Date.now()
@@ -346,6 +379,21 @@ export class Agent extends PluginDurableObject {
       // 这一轮是旧上下文的产物。队列里被取消的 run 同样不再执行（claim 只认 pending）。
       if (!cancelled && result.history?.length) {
         await this.appendHistory(result.history, storage)
+      }
+
+      if (!cancelled && result.ok && result.summaryStage?.length) {
+        await this.stageSummaryInStorage(storage, result.summaryStage)
+      }
+
+      if (!cancelled && result.ok && result.discardedThrough) {
+        const current = await storage.get<string>('history:discardedThrough')
+        if (!current || result.discardedThrough > current) {
+          await storage.put('history:discardedThrough', result.discardedThrough)
+        }
+      }
+
+      if (!cancelled && result.ok && result.pendingConfirmation) {
+        await storage.put('confirm:dangerous', result.pendingConfirmation)
       }
 
       // 终态不再恢复执行。与历史写入处于同一事务，提交后只保留历史需要的图片，
@@ -462,30 +510,60 @@ export class Agent extends PluginDurableObject {
 
   async history(limit: number, summarize?: boolean): Promise<HistoryRow[]> {
     return this.ctx.storage.transaction(async storage => {
-      if (summarize !== undefined) await storage.put('meta:summarize', summarize)
-      const all = await storage.list({ prefix: 'msg:' })
-      const summary = await storage.get<StoredSummary>('summary')
-      const keys = [...all.keys()].sort().filter(key => !summarize || !summary?.coveredThrough || key > summary.coveredThrough)
+      if (summarize !== undefined) {
+        const previous = await storage.get<boolean>('meta:summarize')
+        if (previous !== summarize) await storage.put('meta:summarize', summarize)
+      }
       const keep = Number.isFinite(limit) ? Math.max(0, Math.trunc(limit)) : 0
-      let split = Math.max(0, keys.length - keep)
-      // 条数上限可能切在一轮中间。把孤立的 assistant 一起交给摘要，
-      // 避免后面的 fixMessages 丢掉它、摘要游标又越过这条记录。
-      if (summarize) {
+      if (keep === 0) return []
+      const all = await storage.list({ prefix: 'msg:' })
+      const allKeys = [...all.keys()].sort()
+      // 单参读（summarize === undefined）用于管理/测试查看原始存储，不改写锚点；
+      // 运行时上下文加载（summarize 为 boolean）使用锚点 + 高低水位批量裁剪，避免每轮滑窗击穿缓存。
+      if (summarize === undefined) {
+        const rows: HistoryRow[] = []
+        for (const key of allKeys.slice(-keep)) {
+          const row = await readValue<HistoryRow>(storage, key)
+          if (row) rows.push({ ...row, id: key })
+        }
+        return rows
+      }
+
+      const summary = summarize ? await storage.get<StoredSummary>('summary') : undefined
+      const discardedThrough = await storage.get<string>('history:discardedThrough')
+      const floor = [summary?.coveredThrough, discardedThrough]
+        .filter((key): key is string => Boolean(key))
+        .sort()
+        .at(-1)
+      const keys = allKeys.filter(key => !floor || key > floor)
+
+      let split = 0
+      if (keys.length > keep) {
+        // 超过高水位（history_limit）时一次批量裁到低水位（~60%），并持久化锚点；
+        // 后续多轮起点保持不变，避免滑窗导致 100% 前缀缓存失效，也减少 summary 频繁重写。
+        split = Math.max(0, keys.length - historyLowWater(keep))
+        // 跳过落在轮次中间的孤立 assistant，避免历史以 assistant 开头。
         while (split < keys.length) {
           const first = await readValue<HistoryRow>(storage, keys[split]!)
           if (first?.role !== 'assistant') break
           split++
         }
       }
-      if (summarize) {
-        const dropped: SummaryInput[] = []
-        const stagedThrough = await storage.get<string>('summary:stagedThrough')
-        for (const key of keys.slice(0, split)) {
-          if (stagedThrough && key <= stagedThrough) continue
-          const row = await readValue<HistoryRow>(storage, key)
-          if (row) dropped.push(historySummary({ ...row, id: key }))
+      if (split > 0) {
+        const newThrough = keys[split - 1]!
+        if (!discardedThrough || newThrough > discardedThrough) {
+          await storage.put('history:discardedThrough', newThrough)
         }
-        await this.stageSummaryInStorage(storage, dropped)
+        if (summarize) {
+          const dropped: SummaryInput[] = []
+          const stagedThrough = await storage.get<string>('summary:stagedThrough')
+          for (const key of keys.slice(0, split)) {
+            if (stagedThrough && key <= stagedThrough) continue
+            const row = await readValue<HistoryRow>(storage, key)
+            if (row) dropped.push(historySummary({ ...row, id: key }))
+          }
+          await this.stageSummaryInStorage(storage, dropped)
+        }
       }
       // 只还原需要的行；被裁掉的图片不应全部驻留在 Worker 内存里。
       const rows: HistoryRow[] = []
@@ -549,6 +627,8 @@ export class Agent extends PluginDurableObject {
       await deleteValue(storage, 'summary:pending')
       await deleteValue(storage, 'summary:inflight')
       await storage.delete('summary:stagedThrough')
+      await storage.delete('history:discardedThrough')
+      await storage.delete('confirm:dangerous')
       for (const key of (await storage.list({ prefix: 'checkpoint:' })).keys()) await deleteValue(storage, key)
     })
   }
@@ -717,6 +797,7 @@ export class Agent extends PluginDurableObject {
       }
 
       const lock = await storage.get<{ runId: string }>('lock')
+      await storage.delete('confirm:dangerous')
       if (lock && (await stopRun(lock.runId))) return { stopped: true }
 
       // 兜底：没有锁（或锁指向的 run 已经不在 running）时，扫一遍 run 记录。
@@ -836,4 +917,18 @@ async function nextSequence(storage: Storage): Promise<number> {
   const next = current + 1
   await storage.put('meta:queueSeq', next)
   return next
+}
+
+/** 批量裁剪的低水位：保留约 60%（偶数贴合问答对），让后续多轮共享同一段前缀缓存 */
+function historyLowWater(limit: number): number {
+  if (limit <= 2) return limit
+  const target = Math.round((limit * 0.6) / 2) * 2
+  return Math.max(2, Math.min(limit, target))
+}
+
+/** 识别用户对危险工具二次确认的简短明确回复（仅在存在待确认窗口时检查） */
+function isExplicitConfirmation(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed || trimmed.length > 20) return false
+  return /^(?:确认|确定|同意|继续|执行|确认执行|好的?|可以|允许|yes|y|ok|confirm|proceed)[！!。.\s]*$/i.test(trimmed)
 }

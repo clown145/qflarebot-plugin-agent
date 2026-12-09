@@ -54,6 +54,7 @@ export interface ToolExecuteInput {
   input: unknown
   timezone: string
   allowDangerous?: boolean
+  allowedDangerousTools?: readonly string[]
   /** 审计回调；不传就不记 */
   onAudit?: (entry: {
     toolName: string
@@ -95,6 +96,7 @@ export function createToolRegistry(tools: RegisteredTool[]): ToolRegistry {
         input: input.input,
         timezone: input.timezone,
         allowDangerous: input.allowDangerous,
+        allowedDangerousTools: input.allowedDangerousTools,
       }
 
       // 1. 权限判定

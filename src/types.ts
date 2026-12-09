@@ -38,6 +38,10 @@ export interface InboundMessage {
   targetId: string
   /** 发起人的群角色。决定工具的默认权限级别（见 permissions/default-policy.ts） */
   memberRole?: 'owner' | 'admin' | 'member' | 'unknown'
+  /** 用户已对上一轮 needs_confirmation 显式确认（单次消费，由 DO 状态机签发） */
+  allowDangerous?: boolean
+  /** 用户已显式确认的特定危险工具名列表（仅放行这几个工具，避免误放行其他危险工具） */
+  allowedDangerousTools?: string[]
   /** 入站时间 */
   receivedAt: number
 }
@@ -71,7 +75,12 @@ export type ModelMessage = (
       reasoningSignatures?: LLMReasoningSignature[]
     }
   | { role: 'tool'; toolCallId: string; toolName: string; content: string }
-) & { /** 仅内部用于摘要去重，不发送给模型服务。 */ historyId?: string }
+) & {
+  /** 仅内部用于摘要去重与历史锚点推进，不发送给模型服务。 */
+  historyId?: string
+  /** 仅内部用于保护开场白与会话摘要不被压缩丢弃或错位，不发送给模型服务。 */
+  pinned?: 'begin_dialog' | 'summary'
+}
 
 export type ModelContentPart =
   | { type: 'text'; text: string }
@@ -84,6 +93,8 @@ export interface ModelToolCall {
   name: string
   /** 统一成对象；plugin-llm 的 ToolCall.arguments 是 JSON 字符串，边界上做一次转换 */
   arguments: Record<string, unknown>
+  /** 模型返回的原始 arguments JSON 串；同轮回填优先原样发送，避免重序列化破坏前缀缓存 */
+  rawArguments?: string
 }
 
 export interface ModelTool {
@@ -99,7 +110,13 @@ export interface ModelResponse {
   reasoning?: string
   thoughtSignatures?: LLMThoughtSignature[]
   reasoningSignatures?: LLMReasoningSignature[]
-  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number }
+  usage?: {
+    inputTokens?: number
+    outputTokens?: number
+    totalTokens?: number
+    cachedTokens?: number
+    cacheCreationTokens?: number
+  }
 }
 
 /** run 的终态 */

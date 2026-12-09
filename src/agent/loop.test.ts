@@ -212,10 +212,49 @@ describe('runAgentLoop', () => {
     expect(result.repliedByTool).toBe(false)
   })
 
-  it('累计 usage 并返回', async () => {
-    const result = await runAgentLoop(loopOptions(fakeLLM([{ text: 'a' }]), []))
-    expect(result.usage.inputTokens).toBe(10)
-    expect(result.usage.outputTokens).toBe(5)
+  it('累计 usage（含缓存命中 token）并用真实 input_tokens 校准 contextTokens', async () => {
+    const llm = {
+      ...fakeLLM(),
+      chat: async () => ({
+        text: 'a',
+        alias: 'chat',
+        provider: 'fake',
+        model: 'fake',
+        latency_ms: 1,
+        usage: { input_tokens: 1_234, output_tokens: 56, cached_tokens: 900 },
+      }),
+    } as LLMService
+    const result = await runAgentLoop(loopOptions(llm, []))
+    expect(result.usage).toEqual({ inputTokens: 1_234, outputTokens: 56, cachedTokens: 900 })
+    expect(result.contextTokens).toBe(1_234)
+  })
+
+  it('同轮回填保留模型原始 tool_calls.arguments 字符串（不因重序列化改动空白或格式）', async () => {
+    const rawArgs = '{ "city": "北京", "unit": "celsius" }'
+    let step = 0
+    const seenMessages: unknown[] = []
+    const llm = {
+      ...fakeLLM(),
+      chat: async (req: { messages: unknown[] }) => {
+        seenMessages.push(req.messages)
+        step += 1
+        if (step === 1) {
+          return {
+            text: '',
+            tool_calls: [{ id: 'c1', name: 'weather', arguments: rawArgs }],
+            alias: 'chat',
+            provider: 'fake',
+            model: 'fake',
+            latency_ms: 1,
+          }
+        }
+        return { text: '晴', alias: 'chat', provider: 'fake', model: 'fake', latency_ms: 1 }
+      },
+    } as LLMService
+    await runAgentLoop(loopOptions(llm, [tool('weather', 'ok')]))
+    const step2Messages = seenMessages[1] as Array<{ role: string; tool_calls?: Array<{ arguments: string }> }>
+    const assistantMsg = step2Messages.find((m) => m.role === 'assistant')
+    expect(assistantMsg?.tool_calls?.[0]?.arguments).toBe(rawArgs)
   })
 
   it('onStep 每步都被调用，从 1 开始', async () => {
@@ -481,6 +520,20 @@ describe('取消（/stop）', () => {
 
     await runAgentLoop(loopOptions(llm, [], { signal: controller.signal }))
     expect(seen).toBe(controller.signal)
+  })
+
+  it('会话 ID 通过 cache_key 透传给 llm.chat 供官方 OpenAI/Responses 路由前缀缓存', async () => {
+    let seenKey: string | undefined
+    const llm = {
+      ...fakeLLM(),
+      chat: async (req: { cache_key?: string }) => {
+        seenKey = req.cache_key
+        return { text: '好', alias: 'chat', provider: 'fake', model: 'fake', latency_ms: 1 }
+      },
+    } as unknown as LLMService
+
+    await runAgentLoop(loopOptions(llm, []))
+    expect(seenKey).toBe('group:g1')
   })
 
   it('取消检查失败（DO 抖动）按未取消处理，不误杀对话', async () => {

@@ -24,6 +24,7 @@ export interface LLMCallOptions {
   maxTokens?: number
   timeoutMs?: number
   signal?: AbortSignal
+  cacheKey?: string
 }
 
 /** plugin-llm 抛的错带 code，这里原样保留，让上层能按 code 决定要不要重试 */
@@ -65,7 +66,7 @@ function toChatMessages(messages: ModelMessage[]) {
               tool_calls: message.toolCalls.map((call) => ({
                 id: call.id,
                 name: call.name,
-                arguments: JSON.stringify(call.arguments),
+                arguments: call.rawArguments ?? JSON.stringify(call.arguments),
               })),
             }
           : {}),
@@ -135,6 +136,7 @@ export async function callLLM(llm: LLMService, options: LLMCallOptions): Promise
     ...(options.maxTokens !== undefined ? { max_tokens: options.maxTokens } : {}),
     ...(options.timeoutMs !== undefined ? { timeout_ms: options.timeoutMs } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.cacheKey ? { cache_key: options.cacheKey } : {}),
   }
 
   let result
@@ -150,7 +152,14 @@ export async function callLLM(llm: LLMService, options: LLMCallOptions): Promise
     id: call.id,
     name: call.name,
     arguments: parseToolArguments(call.arguments, call.name),
+    ...(call.arguments !== undefined ? { rawArguments: call.arguments } : {}),
   }))
+
+  const cachedTokens =
+    result.usage?.cached_tokens ??
+    result.usage?.cache_read_input_tokens ??
+    result.usage?.prompt_tokens_details?.cached_tokens
+  const cacheCreationTokens = result.usage?.cache_creation_input_tokens
 
   return {
     ...(result.text ? { content: result.text } : {}),
@@ -164,6 +173,8 @@ export async function callLLM(llm: LLMService, options: LLMCallOptions): Promise
             inputTokens: result.usage.input_tokens,
             outputTokens: result.usage.output_tokens,
             totalTokens: result.usage.total_tokens,
+            ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+            ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
           },
         }
       : {}),

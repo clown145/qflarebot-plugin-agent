@@ -270,22 +270,31 @@ export async function recordToolAudit(
 export async function bumpDailyStats(
   db: PluginDB,
   day: string,
-  delta: { runs?: number; failed?: number; toolCalls?: number; inputTokens?: number; outputTokens?: number },
+  delta: {
+    runs?: number
+    failed?: number
+    toolCalls?: number
+    inputTokens?: number
+    cachedTokens?: number
+    outputTokens?: number
+  },
 ): Promise<void> {
   await db.run(
-    `INSERT INTO {daily_stats} (day, runs, failed, tool_calls, input_tokens, output_tokens)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO {daily_stats} (day, runs, failed, tool_calls, input_tokens, cached_tokens, output_tokens)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(day) DO UPDATE SET
        runs = runs + excluded.runs,
        failed = failed + excluded.failed,
        tool_calls = tool_calls + excluded.tool_calls,
        input_tokens = input_tokens + excluded.input_tokens,
+       cached_tokens = cached_tokens + excluded.cached_tokens,
        output_tokens = output_tokens + excluded.output_tokens`,
     day,
     delta.runs ?? 0,
     delta.failed ?? 0,
     delta.toolCalls ?? 0,
     delta.inputTokens ?? 0,
+    delta.cachedTokens ?? 0,
     delta.outputTokens ?? 0,
   )
 }
@@ -296,6 +305,7 @@ export interface DailyStatsRow {
   failed: number
   tool_calls: number
   input_tokens: number
+  cached_tokens: number
   output_tokens: number
 }
 

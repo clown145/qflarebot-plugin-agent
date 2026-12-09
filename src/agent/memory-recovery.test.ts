@@ -136,20 +136,62 @@ describe('历史回放保留模型请求前缀', () => {
     expect(JSON.stringify(third.at(-1))).toContain('改名后的昵称')
   })
 
-  it('技能指令转成历史后仍使用首次发送的任务正文', async () => {
+  it('技能指令在当前轮附在 user 尾部不击穿历史前缀，回放时只保留任务正文', async () => {
     const app = setup({ enable_skills: true, context_compression: 'off', history_limit: 20 })
     await upsertSkill(app.ctx.db, {
       id: 'writer',
       content: '---\nname: 写作\ndescription: 改写文章\n---\n请将文章改写得更简洁。',
     })
+    await app.turn('先随便聊一句')
+    const beforeSkill = app.chat.mock.calls[0]![0].messages
     await app.turn('/skill writer 把这段改短')
-    const first = app.chat.mock.calls[0]![0].messages.find(message => message.role === 'user')!
-    expect(first.content).toContain('把这段改短')
-    expect(first.content).not.toContain('/skill')
+    const duringSkill = app.chat.mock.calls[1]![0].messages
+    // 激活技能时，之前所有前缀（system + 既有历史）完全不变，前缀缓存 100% 对齐
+    expect(duringSkill.slice(0, beforeSkill.length)).toEqual(beforeSkill)
+    // 唯一一个 system 消息在索引 0，没有中间 system 消息
+    expect(duringSkill.filter(m => m.role === 'system')).toHaveLength(1)
+    const skillTurnUser = duringSkill.at(-1)!
+    expect(skillTurnUser.role).toBe('user')
+    expect(skillTurnUser.content).toContain('<active_skill>')
+    expect(skillTurnUser.content).toContain('把这段改短')
+    expect(skillTurnUser.content).not.toContain('/skill')
+
     await app.turn('再短一点')
-    const replayed = app.chat.mock.calls[1]![0].messages.find(message => message.role === 'user')!
-    expect(replayed).toEqual(first)
-    expect((await app.agent.history(20))[0]?.content).toBe('/skill writer 把这段改短')
+    const afterSkill = app.chat.mock.calls[2]![0].messages
+    // 下一轮继续沿用之前的 system + 历史前缀，回放技能轮时不携带过期技能全文
+    expect(afterSkill.slice(0, beforeSkill.length)).toEqual(beforeSkill)
+    const replayed = afterSkill.filter(m => m.role === 'user')[1]!
+    expect(replayed.content).toContain('把这段改短')
+    expect(replayed.content).not.toContain('/skill')
+    expect(replayed.content).not.toContain('<active_skill>')
+    expect((await app.agent.history(20))[2]?.content).toBe('/skill writer 把这段改短')
+  })
+
+  it('超过 history_limit 时按锚点批量裁剪，窗口内连续多轮前缀 100% 稳定对齐', async () => {
+    const app = setup({ context_compression: 'off', history_limit: 6 })
+    // 连续对话 8 轮（16 条消息），history_limit=6 时低水位为 4，批量丢弃而不是每轮滑动 1 轮
+    for (let i = 0; i < 8; i++) await app.turn(`第${i}轮问题`)
+    // calls[4] 时历史达 8 条触发批量裁剪（8 -> 4，起点落到第 2 轮）；calls[5] 时活性 6 条未超限，应完整命中 calls[4] 前缀
+    const afterTrim = app.chat.mock.calls[4]![0].messages
+    const nextTurn = app.chat.mock.calls[5]![0].messages
+    expect(nextTurn.slice(0, afterTrim.length)).toEqual(afterTrim)
+    // calls[6] 再次超限批量裁剪到第 4 轮，calls[7] 再次完整命中 calls[6] 前缀
+    const secondTrim = app.chat.mock.calls[6]![0].messages
+    const turn8 = app.chat.mock.calls[7]![0].messages
+    expect(turn8.slice(0, secondTrim.length)).toEqual(secondTrim)
+  })
+
+  it('超过 max_context_tokens 时批量压到低水位并持久化锚点，后续多轮直接复用同一前缀', async () => {
+    const app = setup({ context_compression: 'truncate', max_context_tokens: 1_200, history_limit: 20 })
+    const chunk = '这是一段用于测试高低水位压缩稳定性的历史内容。'.repeat(12)
+    // 先铺 6 轮触发一次批量压缩并持久化锚点
+    for (let i = 0; i < 6; i++) await app.turn(`轮次-${i} ${chunk}`)
+    // 再连聊 2 轮短消息，确认不再每轮重新丢头，前缀严格对齐
+    await app.turn('短追问 A')
+    const afterA = app.chat.mock.calls.at(-1)![0].messages
+    await app.turn('短追问 B')
+    const afterB = app.chat.mock.calls.at(-1)![0].messages
+    expect(afterB.slice(0, afterA.length)).toEqual(afterA)
   })
 
   it('关闭身份暴露和切换非视觉模型后，新历史也遵守当前配置', async () => {
@@ -170,12 +212,13 @@ describe('历史回放保留模型请求前缀', () => {
 })
 
 describe('摘要覆盖历史裁剪且可恢复', () => {
-  it('短消息超过条数上限也进入摘要，同一条历史只登记一次', async () => {
+  it('短消息超过条数上限按批次进入摘要，同一条历史只登记一次', async () => {
     const { agent, ctx, llm, turn, chat } = setup()
     for (let i = 0; i < 6; i++) await turn(`事实-${i}`)
     const batch = await agent.takePendingSummary()
-    expect(batch?.coveredMessages).toBe(6)
-    expect(new Set(batch!.messages.map(m => m.id)).size).toBe(6)
+    // history_limit=4 时低水位=2，6 轮分 2 批共裁出 8 条（每批 4 条，而非每轮滑出 2 条）
+    expect(batch?.coveredMessages).toBe(8)
+    expect(new Set(batch!.messages.map(m => m.id)).size).toBe(8)
     expect(batch?.messages[0]?.content).toContain('昵称-alice')
     await agent.restorePendingSummary(batch!)
     await agent.history(4, true)
