@@ -60,6 +60,8 @@ export interface MessageAttachment {
   filename?: string
   /** 图片的内联数据（已 base64），供多模态模型直接吃 */
   dataBase64?: string
+  /** 合法图片因超过识图体积/张数上限而未载入画面，但仍保留 URL 元数据供改图等工具使用 */
+  visionSkipped?: boolean
 }
 
 /** 模型消息。对齐 serverless-agent 的 ModelMessage，也贴近 plugin-llm 的 ChatMessage */

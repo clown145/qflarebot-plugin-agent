@@ -409,6 +409,8 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
       ...(response.usage?.cachedTokens !== undefined ? { cachedTokens: response.usage.cachedTokens } : {}),
     })
     if (!response.toolCalls.length) {
+      const outbound = state.outbound
+      state.outbound = []
       state.result = {
         ...(response.content ? { reply: response.content } : {}),
         ...(response.reasoning !== undefined ? { reasoning: response.reasoning } : {}),
@@ -421,7 +423,7 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
         compactedRounds: state.compactedRounds,
         ...(state.discardedThrough ? { discardedThrough: state.discardedThrough } : {}),
         droppedForSummary: state.droppedForSummary, contextTokens: state.contextTokens,
-        toolTraces: state.toolTraces, outbound: state.outbound,
+        toolTraces: state.toolTraces, outbound,
       }
       // 终态已生成，恢复时直接返回 state.result，不再需要把完整历史和 base64 图片重复写入后续交付检查点。
       state.messages = []

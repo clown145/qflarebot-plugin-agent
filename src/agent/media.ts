@@ -104,9 +104,10 @@ async function downloadImage(url: string): Promise<{
       throw new HttpStatusError(response.status)
     }
 
+    const contentType = response.headers.get('content-type')
     return {
-      bytes: await readImageBytes(response),
-      contentType: response.headers.get('content-type'),
+      bytes: await readImageBytes(response, contentType),
+      contentType,
     }
   }
 
@@ -114,11 +115,11 @@ async function downloadImage(url: string): Promise<{
 }
 
 /** 边读边限量，超限立即取消；不能下载完整大文件后才检查大小。 */
-async function readImageBytes(response: Response): Promise<ArrayBuffer> {
+async function readImageBytes(response: Response, contentType: string | null): Promise<ArrayBuffer> {
   const declared = Number(response.headers.get('content-length'))
   if (declared > MAX_IMAGE_BYTES) {
     await response.body?.cancel()
-    throw new ImageTooLargeError(declared)
+    throw new ImageTooLargeError(declared, contentType)
   }
   if (!response.body) return new ArrayBuffer(0)
   const reader = response.body.getReader()
@@ -131,7 +132,7 @@ async function readImageBytes(response: Response): Promise<ArrayBuffer> {
       size += value.byteLength
       if (size > MAX_IMAGE_BYTES) {
         await reader.cancel()
-        throw new ImageTooLargeError(size)
+        throw new ImageTooLargeError(size, contentType)
       }
       chunks.push(value)
     }
@@ -148,9 +149,47 @@ async function readImageBytes(response: Response): Promise<ArrayBuffer> {
 }
 
 class ImageTooLargeError extends Error {
-  constructor(readonly bytes: number) {
+  constructor(
+    readonly bytes: number,
+    readonly contentType: string | null = null,
+  ) {
     super('图片太大')
     this.name = 'ImageTooLargeError'
+  }
+}
+
+/** 明确声明为非图片类型（如 text/html、application/json）时绝不保留 URL 供后续工具使用 */
+function isNonImageContentType(raw: string | null | undefined): boolean {
+  const normalized = raw?.split(';')[0]?.trim().toLowerCase()
+  if (!normalized) return false
+  if (normalized.startsWith('image/')) return false
+  if (normalized === 'application/octet-stream') return false
+  return true
+}
+
+function canRetainUrlOnly(
+  image: MessageAttachment,
+  responseContentType?: string | null,
+): boolean {
+  const url = image.url?.trim()
+  if (!url || validateFetchUrl(url)) return false
+  if (isNonImageContentType(image.contentType)) return false
+  if (isNonImageContentType(responseContentType)) return false
+  return true
+}
+
+function toVisionSkipped(
+  image: MessageAttachment,
+  responseContentType?: string | null,
+): MessageAttachment {
+  const { dataBase64: _dropped, ...rest } = image
+  const detected = responseContentType?.split(';')[0]?.trim().toLowerCase()
+  return {
+    ...rest,
+    ...(detected?.startsWith('image/') && !rest.contentType?.startsWith('image/')
+      ? { contentType: detected }
+      : {}),
+    visionSkipped: true,
   }
 }
 
@@ -171,11 +210,13 @@ class HttpStatusError extends Error {
 export async function hydrateImageAttachments(
   attachments: MessageAttachment[],
 ): Promise<DownloadResult> {
-  const images = attachments.filter((a) => a.type === 'image').slice(0, MAX_IMAGES)
+  const allImages = attachments.filter((a) => a.type === 'image')
+  const images = allImages.slice(0, MAX_IMAGES)
+  const overflowImages = allImages.slice(MAX_IMAGES)
   const rest = attachments.filter((a) => a.type !== 'image')
 
   const notes: string[] = []
-  if (attachments.filter(a => a.type === 'image').length > MAX_IMAGES) {
+  if (overflowImages.length > 0) {
     notes.push(`图片超过 ${MAX_IMAGES} 张，其余没有读取`)
   }
   const hydrated: MessageAttachment[] = []
@@ -183,16 +224,23 @@ export async function hydrateImageAttachments(
   let totalBytes = 0
 
   for (const image of images) {
+    if (image.visionSkipped) {
+      if (canRetainUrlOnly(image)) hydrated.push(toVisionSkipped(image))
+      continue
+    }
+
     // 已经有 base64 的（重入路径）：按编码后的长度折回原始字节，同样要计入总量。
     // 不折回来就会漏算——一张已有的 700 KB 图 + 三张新图还是可能超限。
     if (image.dataBase64) {
       const rawEstimate = Math.ceil((image.dataBase64.length * 3) / 4)
       if (rawEstimate > MAX_IMAGE_BYTES) {
         notes.push(`有一张图片太大（${Math.round(rawEstimate / 1024)} KB），没有读取`)
+        if (canRetainUrlOnly(image)) hydrated.push(toVisionSkipped(image))
         continue
       }
       if (totalBytes + rawEstimate > MAX_TOTAL_IMAGE_BYTES) {
         notes.push('图片总大小超过上限，最后几张没有读取')
+        if (canRetainUrlOnly(image)) hydrated.push(toVisionSkipped(image))
         continue
       }
       totalBytes += rawEstimate
@@ -212,6 +260,9 @@ export async function hydrateImageAttachments(
       // 单张合格但累计超限：说明「几张中等图叠起来」已经逼近内存与 CPU 预算
       if (totalBytes + buffer.byteLength > MAX_TOTAL_IMAGE_BYTES) {
         notes.push('图片总大小超过上限，最后几张没有读取')
+        if (canRetainUrlOnly(image, response.contentType)) {
+          hydrated.push(toVisionSkipped(image, response.contentType))
+        }
         continue
       }
       totalBytes += buffer.byteLength
@@ -226,6 +277,9 @@ export async function hydrateImageAttachments(
     } catch (error) {
       if (error instanceof ImageTooLargeError) {
         notes.push(`有一张图片太大（${Math.round(error.bytes / 1024)} KB），没有读取`)
+        if (canRetainUrlOnly(image, error.contentType)) {
+          hydrated.push(toVisionSkipped(image, error.contentType))
+        }
         continue
       }
       if (error instanceof HttpStatusError) {
@@ -233,6 +287,12 @@ export async function hydrateImageAttachments(
         continue
       }
       notes.push(`有一张图片下载出错：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  for (const image of overflowImages) {
+    if (canRetainUrlOnly(image)) {
+      hydrated.push(toVisionSkipped(image))
     }
   }
 

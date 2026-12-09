@@ -5,6 +5,8 @@ import type { AgentStub, ReplyFn } from './run.js'
 import type { AgentConfig } from '../config/index.js'
 import { defaultConfig } from '../config/index.js'
 import type { LLMService } from '../llm/contract.js'
+import { setToolSettings } from '../store/d1.js'
+import { createTestDb } from '../store/sqlite-test-db.js'
 import type { InboundMessage } from '../types.js'
 
 const logger: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }
@@ -576,5 +578,223 @@ describe('executeRun', () => {
     )
     const statsCall = dbRuns.find((c) => c.sql.includes('{daily_stats}'))
     expect(statsCall?.params.slice(1)).toEqual([1, 1, 1, 500, 400, 30])
+  })
+
+  it('交付检查点剥离已推进游标的媒体 base64，同时不破坏传给 reply.media 的完整数据（覆盖首次完成路径）', async () => {
+    const img1 = 'BASE64_IMAGE_ONE_DATA'
+    const img2 = 'BASE64_IMAGE_TWO_DATA'
+    let call = 0
+    const llm = {
+      ...fakeLLM(),
+      chat: async () => {
+        call += 1
+        if (call === 1) {
+          return {
+            text: '',
+            tool_calls: [{ id: 'c1', name: 'plugin.draw.generate', arguments: '{}' }],
+            alias: 'chat',
+            provider: 'fake',
+            model: 'fake',
+            latency_ms: 1,
+          }
+        }
+        return { text: '两张图都画好了！', alias: 'chat', provider: 'fake', model: 'fake', latency_ms: 1 }
+      },
+    } as LLMService
+
+    const coreTools = {
+      contractVersion: 1,
+      capture: async () => ({ token: 'inv-1' }),
+      list: async () => [
+        {
+          id: 'draw.generate',
+          owner: 'draw',
+          name: 'generate',
+          revision: 'rev-1',
+          description: '画图',
+          inputSchema: { type: 'object', properties: {} },
+          permission: 'member',
+          sideEffect: 'none',
+          timeoutMs: 5_000,
+        },
+      ],
+      invoke: async () => ({
+        status: 'success',
+        output: { count: 2 },
+        artifacts: [
+          { type: 'image', base64: img1 },
+          { type: 'image', base64: img2 },
+        ],
+      }),
+    }
+
+    const store = createTestDb()
+    try {
+      await setToolSettings(store.db, { disabled: [], enabled: ['plugin.draw.generate'] })
+      const baseCtx = context({ enable_vfs: false })
+      const ctx = {
+        ...baseCtx,
+        db: store.db,
+        service: <T>(name: string) => (name === 'core.tools' ? (coreTools as unknown as T) : (llm as unknown as T)),
+      } as unknown as PluginContext<AgentConfig>
+
+      const savedCheckpoints: import('./loop.js').LoopCheckpoint[] = []
+      const deliveredMedia: import('../tools/types.js').OutboundMedia[] = []
+      const reply = replySpy()
+      reply.media = vi.fn(async (item) => {
+        deliveredMedia.push(structuredClone(item))
+        return true
+      })
+
+      const outcome = await executeRun(
+        {
+          ctx,
+          logger,
+          config: { ...defaultConfig, enable_vfs: false },
+          retryDelayMs: 0,
+          llm,
+          agent: fakeStub({
+            saveCheckpoint: async (_runId, cp) => {
+              savedCheckpoints.push(structuredClone(cp))
+              return true
+            },
+          }),
+          reply,
+        },
+        'run-media-strip',
+        message({ toolInvocation: { token: 'inv-1' } as never }),
+      )
+
+      expect(outcome.ok).toBe(true)
+      expect(deliveredMedia).toEqual([
+        { type: 'image', base64: img1 },
+        { type: 'image', base64: img2 },
+      ])
+      expect(reply.calls).toEqual(['两张图都画好了！'])
+
+      const cpAfterMedia1 = savedCheckpoints.find((cp) => cp.delivery?.media === 1 && !cp.delivery?.text)
+      const cpAfterMedia2 = savedCheckpoints.find((cp) => cp.delivery?.media === 2 && !cp.delivery?.text)
+      const cpAfterText = savedCheckpoints.find((cp) => cp.delivery?.text === true)
+
+      expect(cpAfterMedia1?.outbound).toEqual([])
+      expect(cpAfterMedia1?.result?.outbound?.[0]?.base64).toBeUndefined()
+      expect(cpAfterMedia1?.result?.outbound?.[1]?.base64).toBe(img2)
+
+      expect(cpAfterMedia2?.result?.outbound?.[0]?.base64).toBeUndefined()
+      expect(cpAfterMedia2?.result?.outbound?.[1]?.base64).toBeUndefined()
+
+      expect(JSON.stringify(cpAfterText)).not.toContain(img1)
+      expect(JSON.stringify(cpAfterText)).not.toContain(img2)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('base64 媒体发送失败（返回 false）时，在文本回复中附加明确失败提示', async () => {
+    const reply = replySpy()
+    reply.media = vi.fn(async () => false)
+    const resumedCheckpoint = {
+      version: 1 as const,
+      model: 'chat',
+      messages: [],
+      steps: 2,
+      usedToolCalls: 1,
+      repliedByTool: false,
+      usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0 },
+      compactedRounds: 0,
+      droppedForSummary: [],
+      contextTokens: 10,
+      toolTraces: [],
+      outbound: [],
+      pending: [],
+      result: {
+        reply: '图已画好！',
+        repliedByTool: false,
+        steps: 2,
+        toolCalls: 1,
+        usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0 },
+        compactedRounds: 0,
+        droppedForSummary: [],
+        contextTokens: 10,
+        toolTraces: [],
+        outbound: [{ type: 'image' as const, base64: 'AAA' }],
+      },
+    }
+
+    const outcome = await executeRun(
+      {
+        ctx: context(),
+        logger,
+        config: defaultConfig,
+        retryDelayMs: 0,
+        llm: fakeLLM('不会被调用'),
+        agent: fakeStub({ checkpoint: async () => resumedCheckpoint }),
+        reply,
+      },
+      'run-media-fail-text',
+      message(),
+    )
+
+    expect(outcome.ok).toBe(true)
+    expect(outcome.replied).toBe(true)
+    expect(reply.calls).toHaveLength(1)
+    expect(reply.calls[0]).toContain('图已画好！')
+    expect(reply.calls[0]).toContain('1 个媒体附件发送失败')
+  })
+
+  it('媒体发送抛错且无文本回复时，发送兜底失败提示而非静默结束', async () => {
+    const reply = replySpy()
+    reply.media = vi.fn(async () => {
+      throw new Error('QQ upload failed')
+    })
+    const resumedCheckpoint = {
+      version: 1 as const,
+      model: 'chat',
+      messages: [],
+      steps: 2,
+      usedToolCalls: 1,
+      repliedByTool: true,
+      usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0 },
+      compactedRounds: 0,
+      droppedForSummary: [],
+      contextTokens: 10,
+      toolTraces: [],
+      outbound: [],
+      pending: [],
+      result: {
+        reply: '',
+        repliedByTool: true,
+        steps: 2,
+        toolCalls: 1,
+        usage: { inputTokens: 10, outputTokens: 5, cachedTokens: 0 },
+        compactedRounds: 0,
+        droppedForSummary: [],
+        contextTokens: 10,
+        toolTraces: [],
+        outbound: [
+          { type: 'image' as const, base64: 'AAA' },
+          { type: 'image' as const, base64: 'BBB' },
+        ],
+      },
+    }
+
+    const outcome = await executeRun(
+      {
+        ctx: context(),
+        logger,
+        config: defaultConfig,
+        retryDelayMs: 0,
+        llm: fakeLLM('不会被调用'),
+        agent: fakeStub({ checkpoint: async () => resumedCheckpoint }),
+        reply,
+      },
+      'run-media-fail-notext',
+      message(),
+    )
+
+    expect(outcome.ok).toBe(true)
+    expect(outcome.replied).toBe(true)
+    expect(reply.calls).toHaveLength(1)
+    expect(reply.calls[0]).toContain('2 个媒体附件发送失败')
   })
 })

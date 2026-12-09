@@ -560,21 +560,44 @@ export async function executeRun(
     // 放在纯文本之前：用户的阅读顺序应该是「看到图 → 再看到说明」。
     // 媒体本身不过内容安全（那是二进制），但 caption 会过。
     let replied = false
+    let failedMediaCount = 0
     // 每条投递前持久化游标；中断后不盲目重复发送结果未知的消息。
     const delivery = checkpoint?.delivery ?? { media: 0, text: false }
     if (checkpoint) checkpoint.delivery = delivery
     for (let index = delivery.media; index < (result.outbound?.length ?? 0); index++) {
       const item = result.outbound[index]!
       delivery.media = index + 1
-      if (checkpoint) await saveCheckpoint(checkpoint)
+      if (checkpoint) {
+        stripDeliveredMediaBase64(checkpoint, delivery.media)
+        await saveCheckpoint(checkpoint)
+      }
       await checkCancelled()
       if (!reply.media) {
         logger.warn('回复通道不支持媒体，退化为纯文本链接', { type: item.type })
         const fallback = item.url ? `${item.caption ?? ''} ${item.url}`.trim() : (item.caption ?? '')
-        if (fallback) replied = (await reply(fallback)) || replied
+        if (fallback && item.url) {
+          const sent = await reply(fallback).catch(() => false)
+          if (sent) replied = true
+          else failedMediaCount += 1
+        } else {
+          if (fallback) replied = (await reply(fallback).catch(() => false)) || replied
+          failedMediaCount += 1
+        }
         continue
       }
-      replied = (await reply.media(item).catch(() => false)) || replied
+      const sent = await reply.media(item).catch((error: unknown) => {
+        logger.warn('媒体附件发送异常', {
+          conversation: message.conversation,
+          type: item.type,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        return false
+      })
+      if (sent) {
+        replied = true
+      } else {
+        failedMediaCount += 1
+      }
     }
 
     // 4b. 再发模型的文本回复。工具已经发过就不重复发
@@ -589,15 +612,26 @@ export async function executeRun(
     const trimmedReply = !result.repliedByTool ? (result.reply?.trim() ?? '') : ''
     const outbound = trimmedReply ? filterOutbound(trimmedReply, config) : null
     const outboundBlocked = outbound?.blocked === true
-    if (!delivery.text && outbound) {
+    if (!delivery.text && (outbound || failedMediaCount > 0)) {
       delivery.text = true
-      if (checkpoint) await saveCheckpoint(checkpoint)
+      if (checkpoint) {
+        stripDeliveredMediaBase64(checkpoint, delivery.media)
+        await saveCheckpoint(checkpoint)
+      }
       await checkCancelled()
-      if (outbound.blocked) {
+      if (outbound?.blocked) {
         logger.warn('出站内容命中安全关键词，已拦截', { conversation: message.conversation })
-        replied = await reply(BLOCKED_REPLY).catch(() => false)
+        replied = (await reply(BLOCKED_REPLY).catch(() => false)) || replied
+      } else if (outbound) {
+        const text =
+          failedMediaCount > 0
+            ? `${outbound.text}\n\n（注：有 ${failedMediaCount} 个媒体附件发送失败，请稍后重试）`
+            : outbound.text
+        replied = (await reply(text)) || replied
       } else {
-        replied = await reply(outbound.text)
+        replied =
+          (await reply(`有 ${failedMediaCount} 个媒体附件发送失败，请稍后重试。`).catch(() => false)) ||
+          replied
       }
     }
 
@@ -915,6 +949,32 @@ export function replyFromSession(session: {
   }
 
   return reply
+}
+
+/**
+ * 清理检查点里已推进交付游标的媒体 base64：
+ * - 不原地修改数组中的条目对象，避免影响调用方本地持有的 `item.base64`；
+ * - 同步清空旧检查点可能残留的顶层 `checkpoint.outbound` 副本。
+ */
+function stripDeliveredMediaBase64(checkpoint: LoopCheckpoint, deliveredCount: number): void {
+  if (checkpoint.result && checkpoint.outbound.length > 0) {
+    checkpoint.outbound = []
+  }
+  const outbound = checkpoint.result?.outbound
+  if (!outbound?.length || deliveredCount <= 0) return
+  const limit = Math.min(deliveredCount, outbound.length)
+  let changed = false
+  const next = outbound.map((entry, index) => {
+    if (index < limit && entry.base64 !== undefined) {
+      changed = true
+      const { base64: _dropped, ...rest } = entry
+      return rest
+    }
+    return entry
+  })
+  if (changed && checkpoint.result) {
+    checkpoint.result.outbound = next
+  }
 }
 
 /**

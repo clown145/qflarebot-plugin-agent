@@ -437,6 +437,10 @@ function neutralizeParts(parts: ModelContentPart[]): ModelContentPart[] {
   )
 }
 
+function sanitizeImageUrl(raw?: string): string | undefined {
+  return raw?.replace(/[\r\n]+/g, '').trim() || undefined
+}
+
 function buildUserContent(message: Pick<InboundMessage, 'text' | 'quotedText' | 'attachments'>, supportsVision: boolean): ModelContent {
   const images = message.attachments.filter((a) => a.type === 'image')
   const attachmentNotes = message.attachments.filter(a => a.type !== 'image').map(a =>
@@ -447,16 +451,43 @@ function buildUserContent(message: Pick<InboundMessage, 'text' | 'quotedText' | 
   // 没有图片，或者模型不吃图片：退回纯文本，把图片地址写进正文
   if (images.length === 0 || !supportsVision) {
     const imageNote = images.length
-      ? `\n\n（用户发了 ${images.length} 张图片，但当前模型不支持图片输入：${images.map((i) => i.url ?? '').join(' ')}）`
+      ? `\n\n（用户发了 ${images.length} 张图片，但当前模型不支持图片输入：${images.map((i) => sanitizeImageUrl(i.url) ?? '').join(' ')}）`
       : ''
     return `${text}${imageNote}`
   }
 
   const parts: ModelContentPart[] = []
   if (text) parts.push({ type: 'text', text })
+  let imageIndex = 0
   for (const image of images) {
-    if (message.quotedText !== undefined && (image.dataBase64 || image.url)) {
-      parts.push({ type: 'text', text: image.source === 'quote' ? '引用消息中的图片：' : '当前消息中的图片：' })
+    const url = sanitizeImageUrl(image.url)
+    if (image.visionSkipped) {
+      if (!url) continue
+      imageIndex += 1
+      if (message.quotedText !== undefined) {
+        const label = image.source === 'quote' ? '引用消息中的图片' : '当前消息中的图片'
+        parts.push({
+          type: 'text',
+          text: `${label}（URL: ${url}；原图超过识图上限，未载入画面，但仍可用于改图等工具）`,
+        })
+      } else {
+        const label = image.source === 'quote' ? '引用图片' : '图片'
+        parts.push({
+          type: 'text',
+          text: `[${label} ${imageIndex} URL: ${url}（原图超过识图上限，未载入画面，但仍可用于改图等工具）]`,
+        })
+      }
+      continue
+    }
+    if (!image.dataBase64 && !url) continue
+    imageIndex += 1
+    // 视觉模式下把图片 URL 显式写入紧邻的文本片段，方便模型在改图等工具调用中传参
+    if (message.quotedText !== undefined) {
+      const label = image.source === 'quote' ? '引用消息中的图片' : '当前消息中的图片'
+      parts.push({ type: 'text', text: url ? `${label}（URL: ${url}）：` : `${label}：` })
+    } else if (url) {
+      const label = image.source === 'quote' ? '引用图片' : '图片'
+      parts.push({ type: 'text', text: `[${label} ${imageIndex} URL: ${url}]` })
     }
     if (image.dataBase64) {
       parts.push({
@@ -464,8 +495,8 @@ function buildUserContent(message: Pick<InboundMessage, 'text' | 'quotedText' | 
         data: image.dataBase64,
         ...(image.contentType ? { mediaType: image.contentType } : {}),
       })
-    } else if (image.url) {
-      parts.push({ type: 'image', url: image.url })
+    } else if (url) {
+      parts.push({ type: 'image', url })
     }
   }
   return parts.length ? parts : text

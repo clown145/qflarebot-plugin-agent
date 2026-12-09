@@ -558,4 +558,37 @@ describe('取消（/stop）', () => {
     )
     expect(steps).toEqual([1, 2])
   })
+
+  it('终态检查点清空 state.outbound，只保留 state.result.outbound 中的一份 Base64 产物', async () => {
+    const base64 = 'A'.repeat(2_048)
+    const drawTool: RegisteredTool = {
+      ...tool('draw.generate', { ok: true }),
+      execute: async () => ({
+        status: 'success',
+        output: { ok: true },
+        artifacts: [{ type: 'image', base64 }],
+      }),
+    }
+    const llm = fakeLLM([
+      { toolCalls: [{ id: 'c1', name: 'draw.generate', arguments: {} }] },
+      { text: '图已画好！' },
+    ])
+    const checkpoints: import('./loop.js').LoopCheckpoint[] = []
+    const result = await runAgentLoop(
+      loopOptions(llm, [drawTool], {
+        onCheckpoint: async (cp: import('./loop.js').LoopCheckpoint) => {
+          checkpoints.push(structuredClone(cp))
+        },
+      }),
+    )
+
+    const finalCheckpoint = checkpoints.at(-1)!
+    expect(finalCheckpoint.messages).toEqual([])
+    expect(finalCheckpoint.outbound).toEqual([])
+    expect(finalCheckpoint.result?.outbound).toEqual([{ type: 'image', base64 }])
+    expect(result.outbound).toEqual([{ type: 'image', base64 }])
+    // Base64 载荷在终态检查点 JSON 里只出现一次（消除 state.outbound + state.result.outbound 双重序列化）
+    const serialized = JSON.stringify(finalCheckpoint)
+    expect(serialized.split(base64).length - 1).toBe(1)
+  })
 })
