@@ -131,7 +131,61 @@ function renderTools() {
     row.appendChild(sw)
     box.appendChild(row)
   }
+  renderDeliveryPanel()
   notifyResize()
+}
+
+/** 文件引擎独立入口：配置仍由 artifact.export 声明并复用统一安全配置弹窗。 */
+function renderDeliveryPanel() {
+  const all = state.tools?.list ?? []
+  const tool = all.find((item) => item.name === 'artifact.export')
+  const summary = $('deliverySummary')
+  const stateBox = $('deliveryConfigState')
+  const button = $('deliveryConfigBtn')
+  const detail = $('deliveryToolConfig')
+  if (!summary || !stateBox || !button || !detail) return
+
+  summary.innerHTML = ''
+  stateBox.innerHTML = ''
+  detail.innerHTML = ''
+  const configured = new Set(tool?.configuredKeys ?? [])
+  const fields = tool?.configFields ?? []
+  const requiredKeys = ['deliveryEngineUrl', 'deliveryApiKey', 'deliveryMode']
+  const ready = Boolean(tool && requiredKeys.every((key) => configured.has(key)))
+  const enabled = Boolean(tool?.enabled)
+
+  for (const [label, value] of [
+    ['Artifact 工具', tool ? (enabled ? '已启用' : '已关闭') : '未注册'],
+    ['交付配置', ready ? '三项配置齐全' : '配置不完整'],
+    ['连接状态', '尚未执行连接测试'],
+  ]) {
+    const card = document.createElement('div')
+    card.className = 'stat'
+    const name = document.createElement('div')
+    name.className = 'stat-label'
+    name.textContent = label
+    const content = document.createElement('div')
+    content.className = 'stat-value'
+    content.textContent = value
+    card.append(name, content)
+    summary.appendChild(card)
+  }
+
+  const badge = document.createElement('span')
+  badge.className = 'badge ' + (ready ? 'badge--success' : 'badge--warning')
+  badge.textContent = ready ? '配置已保存（密钥不回显）' : '等待配置'
+  stateBox.appendChild(badge)
+
+  const description = document.createElement('p')
+  description.className = 'item-meta'
+  description.textContent = tool
+    ? '配置字段由 artifact.export 注册；API Key 仅显示是否已设置，不会回传明文。'
+    : '当前运行时工具目录没有 artifact.export。请检查 enable_artifacts、工具总开关及插件版本。'
+  detail.appendChild(description)
+
+  button.disabled = !tool || fields.length === 0
+  button.textContent = fields.length ? '打开交付配置' : '配置入口不可用'
+  button.onclick = () => { if (tool && fields.length) void openToolConfig(tool) }
 }
 
 async function saveToolSwitch(name, enabled) {
