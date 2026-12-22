@@ -73,11 +73,18 @@ describe('交互结构：页内标签而不是侧边导航', () => {
     expect(PAGE_HTML).not.toContain('<aside')
   })
 
-  it('七个标签一一对应面板', () => {
+  it('八个标签一一对应面板', () => {
     const tabs = [...PAGE_HTML.matchAll(/data-tab="(\w+)"/g)].map((m) => m[1]).sort()
     const panels = [...PAGE_HTML.matchAll(/data-panel="(\w+)"/g)].map((m) => m[1]).sort()
-    expect(tabs).toEqual(['behavior', 'data', 'mcp', 'memory', 'model', 'skills', 'tools'])
+    expect(tabs).toEqual(['behavior', 'data', 'delivery', 'mcp', 'memory', 'model', 'skills', 'tools'])
     expect(panels).toEqual(tabs)
+  })
+
+  it('文件引擎标签存在独立面板与配置入口', () => {
+    expect(PAGE_HTML).toContain('data-tab="delivery"')
+    expect(PAGE_HTML).toContain('data-panel="delivery"')
+    expect(PAGE_HTML).toContain('id="deliveryConfigBtn"')
+    expect(PAGE_HTML).toContain('id="deliverySummary"')
   })
 
   it('标签记在地址里，刷新不跳回第一个', () => {

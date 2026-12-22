@@ -23,6 +23,7 @@ export const PAGE_HTML_BODY = `
     <button class="seg-btn" role="tab" id="tab-model" aria-controls="panel-model" tabindex="0" data-tab="model" type="button" aria-selected="true">模型与人格</button>
     <button class="seg-btn" role="tab" id="tab-behavior" aria-controls="panel-behavior" tabindex="-1" data-tab="behavior" type="button" aria-selected="false">对话行为</button>
     <button class="seg-btn" role="tab" id="tab-tools" aria-controls="panel-tools" tabindex="-1" data-tab="tools" type="button" aria-selected="false">工具</button>
+    <button class="seg-btn" role="tab" id="tab-delivery" aria-controls="panel-delivery" tabindex="-1" data-tab="delivery" type="button" aria-selected="false">文件引擎</button>
     <button class="seg-btn" role="tab" id="tab-skills" aria-controls="panel-skills" tabindex="-1" data-tab="skills" type="button" aria-selected="false">技能</button>
     <button class="seg-btn" role="tab" id="tab-memory" aria-controls="panel-memory" tabindex="-1" data-tab="memory" type="button" aria-selected="false">长期记忆</button>
     <button class="seg-btn" role="tab" id="tab-mcp" aria-controls="panel-mcp" tabindex="-1" data-tab="mcp" type="button" aria-selected="false">MCP 服务</button>
@@ -413,6 +414,31 @@ export const PAGE_HTML_BODY = `
       </div>
       <div id="toolList"></div>
     </section>
+  </section>
+
+  <!-- ==================== 文件引擎 ==================== -->
+  <section class="panel" data-panel="delivery" role="tabpanel" id="panel-delivery" aria-labelledby="tab-delivery">
+    <div class="stack">
+      <section class="qb-card" style="padding: var(--qb-space-4)">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Xiaoman 文件引擎</h2>
+            <p class="card-desc">统一管理 Word、PDF、PowerPoint、Excel 的生成与 QQ 交付配置。</p>
+          </div>
+          <div class="card-actions">
+            <button class="qb-btn qb-btn--primary" id="deliveryConfigBtn" type="button">配置交付服务</button>
+          </div>
+        </div>
+        <div class="stat-grid" id="deliverySummary"></div>
+        <div id="deliveryConfigState" class="item-tags"></div>
+        <p class="qb-muted">API Key 以密码形式保存，服务端不会向页面回传明文。连接状态将在配置后通过真实请求验证。</p>
+      </section>
+      <section class="qb-card" style="padding: var(--qb-space-4)">
+        <h3 class="card-title">交付配置</h3>
+        <p class="card-desc">配置项由 Artifact Engine 的 artifact.export 工具声明；保存后复用现有工具配置存储。</p>
+        <div id="deliveryToolConfig"></div>
+      </section>
+    </div>
   </section>
 
   <!-- ==================== 技能 ==================== -->

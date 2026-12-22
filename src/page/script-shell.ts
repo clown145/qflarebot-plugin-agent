@@ -144,7 +144,7 @@ function confirmAction({ title, text, confirmText = '确定', cancelText = '取�
 
 /* ---------------------------------------------------------------- 标签 */
 
-const TABS = ['model', 'behavior', 'tools', 'skills', 'memory', 'mcp', 'data']
+const TABS = ['model', 'behavior', 'tools', 'delivery', 'skills', 'memory', 'mcp', 'data']
 let currentTab = 'model'
 
 function applyTab(name, animate = true) {
