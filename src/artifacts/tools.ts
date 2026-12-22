@@ -886,9 +886,9 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
     // ================================================================
     {
       source: ARTIFACT_SOURCE,
-      configFields: DELIVERY_CONFIG_FIELDS,
       definition: {
         name: 'artifact.export',
+        configFields: DELIVERY_CONFIG_FIELDS,
         title: '交付受管文件或管理下载分享链接',
         description:
           '将指定受管文件发送到当前 QQ 会话，或通过 Xiaoman Delivery Engine 重新生成下载链接 (action="regenerate_link")、撤销分享链接 (action="revoke_link")、查询交付状态 (action="delivery_status")。',
