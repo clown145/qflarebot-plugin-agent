@@ -149,7 +149,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
         permission: { level: 1, scopes: ['workspace:read'] },
         sideEffect: 'workspace_write',
-        timeoutMs: 25_000,
+        timeoutMs: 12_000,
       },
       execute: async (context) => {
         try {
@@ -265,7 +265,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
         permission: { level: 1, scopes: ['workspace:read'] },
         sideEffect: 'none',
-        timeoutMs: 20_000,
+        timeoutMs: 10_000,
       },
       execute: async (context) => {
         try {
@@ -393,7 +393,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
         permission: { level: 1, scopes: ['workspace:read'] },
         sideEffect: 'workspace_write',
-        timeoutMs: 25_000,
+        timeoutMs: 12_000,
       },
       execute: async (context) => {
         try {
@@ -516,7 +516,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
         permission: { level: 1, scopes: ['workspace:read'] },
         sideEffect: 'workspace_write',
-        timeoutMs: 30_000,
+        timeoutMs: 15_000,
       },
       execute: async (context) => {
         try {
@@ -599,7 +599,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
         permission: { level: 1, scopes: ['workspace:read'] },
         sideEffect: 'none',
-        timeoutMs: 20_000,
+        timeoutMs: 10_000,
       },
       execute: async (context) => {
         try {
@@ -657,7 +657,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
         permission: { level: 1, scopes: ['workspace:read'] },
         sideEffect: 'none',
-        timeoutMs: 20_000,
+        timeoutMs: 10_000,
       },
       execute: async (context) => {
         try {
