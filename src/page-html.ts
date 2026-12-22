@@ -23,6 +23,7 @@ export const PAGE_HTML_BODY = `
     <button class="seg-btn" role="tab" id="tab-model" aria-controls="panel-model" tabindex="0" data-tab="model" type="button" aria-selected="true">模型与人格</button>
     <button class="seg-btn" role="tab" id="tab-behavior" aria-controls="panel-behavior" tabindex="-1" data-tab="behavior" type="button" aria-selected="false">对话行为</button>
     <button class="seg-btn" role="tab" id="tab-tools" aria-controls="panel-tools" tabindex="-1" data-tab="tools" type="button" aria-selected="false">工具</button>
+    <button class="seg-btn" role="tab" id="tab-delivery" aria-controls="panel-delivery" tabindex="-1" data-tab="delivery" type="button" aria-selected="false">文件引擎</button>
     <button class="seg-btn" role="tab" id="tab-skills" aria-controls="panel-skills" tabindex="-1" data-tab="skills" type="button" aria-selected="false">技能</button>
     <button class="seg-btn" role="tab" id="tab-memory" aria-controls="panel-memory" tabindex="-1" data-tab="memory" type="button" aria-selected="false">长期记忆</button>
     <button class="seg-btn" role="tab" id="tab-mcp" aria-controls="panel-mcp" tabindex="-1" data-tab="mcp" type="button" aria-selected="false">MCP 服务</button>
