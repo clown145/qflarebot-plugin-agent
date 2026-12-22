@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/xiaoman-harness]
     tags: ['v*']
   pull_request:
 
