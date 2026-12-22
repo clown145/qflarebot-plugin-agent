@@ -66,6 +66,8 @@ import {
 } from './plugin-tools.js'
 import type { AgentService } from './agent-service.js'
 import { getSkill, listSkills } from './skills/store.js'
+import { createMemoryEngineFromContext } from './memory/engine.js'
+import { MCPConfigStore } from './mcp/config-store.js'
 
 export { Agent }
 
@@ -450,6 +452,8 @@ export default definePlugin<AgentConfig>({
               ? `可用别名：${models.join('、')}`
               : `别名列表读取失败${error ? `：${error}` : ''}`,
           `工具调用：${cfg.enable_tools ? '开' : '关'}`,
+          `长期记忆：${cfg.enable_memory ? '开' : '关'}`,
+          `MCP 网关：${cfg.enable_mcp ? '开' : '关'}`,
           `步数上限：${cfg.max_model_steps}`,
         ]
         return lines.join('\n')
@@ -554,8 +558,10 @@ export default definePlugin<AgentConfig>({
             ctx.logger.warn('迁移旧版会话恢复索引失败', { error: String(error) })
           }
           await maybePruneAudit(ctx, now, cfg)
+          await maybePruneMcpRecords(ctx)
         }
         await serviceConversationObjects(ctx, startedAt)
+        await maybeFlushMemoryQueue(ctx, startedAt, cfg)
       },
     },
   },
@@ -1016,6 +1022,40 @@ async function maybePruneAudit(
 
   const removed = await pruneToolAudit(ctx.db, now - AUDIT_RETENTION_MS)
   if (removed > 0) ctx.logger.info('清理过期审计', { removed })
+}
+
+/** 清理过期的 MCP 调用日志与幂等记录（默认保留 7 天） */
+async function maybePruneMcpRecords(ctx: PluginContext<AgentConfig>): Promise<void> {
+  try {
+    const store = new MCPConfigStore(ctx.db)
+    await store.pruneOldRecords(AUDIT_RETENTION_MS)
+  } catch (error) {
+    ctx.logger.debug('清理过期 MCP 日志跳过', { error: String(error) })
+  }
+}
+
+/** 在 cron 剩余预算内低频消费长期记忆异步提取队列，避免每条普通消息都调用模型 */
+async function maybeFlushMemoryQueue(
+  ctx: PluginContext<AgentConfig>,
+  startedAt: number,
+  config: AgentConfig,
+): Promise<void> {
+  if (!config.enable_memory) return
+  const deadline = startedAt + CRON_BUDGET_MS
+  if (Date.now() + 10_000 >= deadline) return
+  const llm = tryLLM(ctx)
+  if (!llm) return
+  try {
+    const engine = await createMemoryEngineFromContext(ctx)
+    await engine.flushExtractionQueue({
+      llm,
+      model: config.model,
+      deadline,
+      limit: 2,
+    })
+  } catch (error) {
+    ctx.logger.warn('长期记忆异步提取队列处理失败', { error: String(error) })
+  }
 }
 
 // ---------------------------------------------------------------- 工具函数

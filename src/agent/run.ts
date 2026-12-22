@@ -42,6 +42,10 @@ import { getSkill, listSkills, type LoadedSkill, type SkillCatalogItem } from '.
 import { parseSkillCommand } from '../skills/context.js'
 import { buildFragmentBlock, listActiveFragments } from '../prompt-fragments.js'
 import { loadFrameworkTools } from './plugin-tool-adapter.js'
+import { createMemoryEngineFromContext, type MemoryEngine } from '../memory/engine.js'
+import { createMemoryTools } from '../memory/tools.js'
+import type { MemoryActor } from '../memory/types.js'
+import { createMCPGateway, type MCPGateway } from '../mcp/index.js'
 
 /** release / retryLater 之后可能返回「队列里下一个已认领的 run」 */
 export interface NextRun {
@@ -189,6 +193,17 @@ async function runLoopOnce(input: {
   // 工具栏开关：读取失败时保留内置工具的默认行为，插件工具保持关闭。
   const toolSettings = await getToolSettings(ctx.db).catch(() => undefined)
 
+  let cachedMemoryEngine: Promise<MemoryEngine> | undefined
+  const getMemoryEngine = (): Promise<MemoryEngine> => {
+    cachedMemoryEngine ??= createMemoryEngineFromContext(ctx)
+    return cachedMemoryEngine
+  }
+
+  const mcpGateway =
+    config.enable_tools && config.enable_mcp && hasQueryableDb(ctx.db)
+      ? createMCPGateway({ db: ctx.db, logger })
+      : undefined
+
   // 人格的工具白名单与全局开关**叠加**：先按人格收窄，再减掉全局关掉的。
   //
   // 两者都表达「不给模型用」，但来源不同：人格白名单是**按角色**收窄
@@ -198,179 +213,222 @@ async function runLoopOnce(input: {
   // 注意 `allowedTools === undefined` 表示不限（老配置没这个字段），
   // 而 `[]` 表示「什么都不能用」——这两者含义相反，不能糊成一样。
   const disabled = new Set(toolSettings?.disabled ?? [])
-  const registry = await buildRegistry(
-    ctx,
-    config,
-    r2Ready,
-    disabled,
-    persona.allowedTools,
-    toolSettings?.config ?? {},
-    message.toolInvocation ?? null,
-    new Set(toolSettings?.enabled ?? []),
-  )
+  try {
+    const registry = await buildRegistry(
+      ctx,
+      config,
+      r2Ready,
+      disabled,
+      persona.allowedTools,
+      toolSettings?.config ?? {},
+      message.toolInvocation ?? null,
+      new Set(toolSettings?.enabled ?? []),
+      {
+        ...(mcpGateway ? { mcpGateway } : {}),
+        getMemoryEngine,
+      },
+    )
 
-  // 技能：**渐进披露**。
-  //
-  // 每轮只带目录（≤40 行 `id: 描述`，固定的小开销），
-  // 完整正文只在用户显式 `/skill <id> <任务>` 激活时才注入（用到才付的大开销）。
-  // 读失败同样不该中断对话——技能是增强，不是必需品。
-  let skillCatalog: SkillCatalogItem[] = []
-  let activeSkill: LoadedSkill | undefined
-  let effectiveMessage = message
-  if (!hasCheckpointMessages && config.enable_skills) {
-    skillCatalog = await listSkills(ctx.db).catch(() => [])
-
-    // 人格的可见技能白名单（AstrBot Persona.skills）。
-    // `undefined` = 不限；数组（含空）才过滤 —— 两者含义相反，不能写成 `?? []`。
+    // 技能：**渐进披露**。
     //
-    // 只过滤目录不够：用户仍可能手动 `/skill <id>` 激活一个被挡掉的技能，
-    // 所以**激活路径也要判**。否则白名单只是「不显示」，不是「不能用」。
-    const visibleSkill = (id: string): boolean =>
-      persona.allowedSkills === undefined || persona.allowedSkills.includes(id)
+    // 每轮只带目录（≤40 行 `id: 描述`，固定的小开销），
+    // 完整正文只在用户显式 `/skill <id> <任务>` 激活时才注入（用到才付的大开销）。
+    // 读失败同样不该中断对话——技能是增强，不是必需品。
+    let skillCatalog: SkillCatalogItem[] = []
+    let activeSkill: LoadedSkill | undefined
+    let effectiveMessage = message
+    if (!hasCheckpointMessages && config.enable_skills) {
+      skillCatalog = await listSkills(ctx.db).catch(() => [])
 
-    if (persona.allowedSkills !== undefined) {
-      skillCatalog = skillCatalog.filter((skill) => visibleSkill(skill.id))
-    }
+      // 人格的可见技能白名单（AstrBot Persona.skills）。
+      // `undefined` = 不限；数组（含空）才过滤 —— 两者含义相反，不能写成 `?? []`。
+      //
+      // 只过滤目录不够：用户仍可能手动 `/skill <id>` 激活一个被挡掉的技能，
+      // 所以**激活路径也要判**。否则白名单只是「不显示」，不是「不能用」。
+      const visibleSkill = (id: string): boolean =>
+        persona.allowedSkills === undefined || persona.allowedSkills.includes(id)
 
-    const activated = parseSkillCommand(message.text)
-    if (activated) {
-      if (!visibleSkill(activated.skillId)) {
-        // 明确告知而不是静默当普通消息：用户以为激活了、实际没有，
-        // 后面的回答会完全跑偏，比直接说清楚更糟。
-        logger.warn('技能不在当前人格的可见范围内', {
-          skillId: activated.skillId,
-          persona: persona.name,
-        })
-        effectiveMessage = {
-          ...message,
-          text: `（技能 ${activated.skillId} 在当前人格下不可用）${activated.userText || ''}`.trim(),
-        }
-      } else {
-        const found = await getSkill(ctx.db, activated.skillId).catch(() => null)
-        if (found) {
-          activeSkill = found
-          // `/skill` 这段不该进模型，替换成任务正文。没有正文时给一句兜底，
-          // 否则会发一条空的 user 消息（部分 provider 直接 400）。
+      if (persona.allowedSkills !== undefined) {
+        skillCatalog = skillCatalog.filter((skill) => visibleSkill(skill.id))
+      }
+
+      const activated = parseSkillCommand(message.text)
+      if (activated) {
+        if (!visibleSkill(activated.skillId)) {
+          // 明确告知而不是静默当普通消息：用户以为激活了、实际没有，
+          // 后面的回答会完全跑偏，比直接说清楚更糟。
+          logger.warn('技能不在当前人格的可见范围内', {
+            skillId: activated.skillId,
+            persona: persona.name,
+          })
           effectiveMessage = {
             ...message,
-            text: activated.userText || '请按这个技能说明执行。',
+            text: `（技能 ${activated.skillId} 在当前人格下不可用）${activated.userText || ''}`.trim(),
           }
         } else {
-          logger.warn('技能不存在，按普通消息处理', { skillId: activated.skillId })
+          const found = await getSkill(ctx.db, activated.skillId).catch(() => null)
+          if (found) {
+            activeSkill = found
+            // `/skill` 这段不该进模型，替换成任务正文。没有正文时给一句兜底，
+            // 否则会发一条空的 user 消息（部分 provider 直接 400）。
+            effectiveMessage = {
+              ...message,
+              text: activated.userText || '请按这个技能说明执行。',
+            }
+          } else {
+            logger.warn('技能不存在，按普通消息处理', { skillId: activated.skillId })
+          }
         }
       }
     }
-  }
 
-  // 先建工具集再拼提示词：有工具时要在系统提示词里追加「工具使用规范」，
-  // 需要知道这一轮到底开放了哪些（对标 AstrBot 的 TOOL_CALL_PROMPT）
-  //
-  // **人格提示词是追加，不是替换**（`personaPrompt` 单独传）：
-  // 基础提示词里的运行时约定（时间、会话、工具规范、回复格式）不能被丢掉，
-  // 否则配了人格之后模型就丢失回复约定、也不知道有工具了。
-  // 其他插件注册的提示词片段。读失败不该中断对话——这是增强，不是必需品。
-  // 注意它属于 system 的**稳定部分**：只要插件不改片段，前缀缓存就命中。
-  const fragmentBlock = hasCheckpointMessages
-    ? undefined
-    : buildFragmentBlock(await listActiveFragments(ctx.db).catch(() => []))
-
-  const messages = input.checkpoint?.messages ?? buildMessages(effectiveMessage, history, {
-    systemPrompt: config.system_prompt,
-    ...(persona.prompt ? { personaPrompt: persona.prompt } : {}),
-    timezone: config.timezone,
-    historyLimit: config.history_limit,
-    supportsVision: modelInfo?.capabilities.includes('image') ?? false,
-    toolNames: registry.list().map((tool) => tool.definition.name),
-    ...(fragmentBlock ? { pluginPrompts: [fragmentBlock] } : {}),
-    exposeSenderId: config.expose_sender_id,
-    exposeDatetime: config.expose_datetime,
-    ...(persona.beginDialogs.length ? { beginDialogs: persona.beginDialogs } : {}),
-    ...(skillCatalog.length ? { skillCatalog } : {}),
-    ...(activeSkill ? { activeSkill } : {}),
-    // 摘要只在 summary 模式下带：truncate / off 的用户不该多花一次 DO 读
-    ...(summary ? { summary } : {}),
-  })
-  // 正文可能经过 /skill 处理，且与展示用的 displayText 不同，必须保存首次装配值。
-  // 旧检查点没有这份记录时不补造，完成后仍沿用旧历史回放。
-  const historyInput = input.checkpoint
-    ? input.checkpoint.historyInput
-    : {
-        text: effectiveMessage.text,
-        ...(effectiveMessage.quotedText !== undefined ? { quotedText: effectiveMessage.quotedText } : {}),
-        scene: effectiveMessage.scene,
-        receivedAt: effectiveMessage.receivedAt,
-      }
-
-  return runAgentLoop({
-    checkpoint: input.checkpoint,
-    onCheckpoint: async state => {
-      if (historyInput) state.historyInput = historyInput
-      await input.onCheckpoint?.(state)
-    },
-    deadline: input.deadline,
-    llm,
-    registry,
-    logger,
-    model,
-    messages,
-    maxModelSteps: config.max_model_steps,
-    maxToolCalls: config.max_tool_calls,
-    requestTimeoutMs: config.request_timeout_ms,
-    // 取消：signal 打断正在飞的模型调用，isCancelled 在每步开头问一次 DO。
-    // 两条都要有——只靠 signal 的话，abort 只发生在轮询器发现取消的那一刻，
-    // 而在那个 tick 之前到达的步仍会继续；只靠轮询的话，用户按 /stop 之后
-    // 还得等当前这次模型调用自己吐完（可能几十秒）。
-    ...(input.signal ? { signal: input.signal } : {}),
-    isCancelled: () => isRunCancelled(agent, runId, input.leaseId),
-    // 重试下沉到**单次模型调用**：loop 状态与已执行的工具都不重来。
-    retry: input.retry ?? { times: 1, delayMs: RETRY_DELAY_MS },
-    // 每步之前续租：单次 run 最坏 8 步 × 20 秒 = 160 秒，必然超过 LEASE_MS(90s)。
-    // 不续的话另一个执行者会在锁过期后接手同一个 run，用户收到两条回复。
-    onStep: () => renewLease(agent, runId, logger, input.leaseId),
-    // 压缩在 loop 内部每步前执行（工具结果会不断堆进 messages）。
+    // 先建工具集再拼提示词：有工具时要在系统提示词里追加「工具使用规范」，
+    // 需要知道这一轮到底开放了哪些（对标 AstrBot 的 TOOL_CALL_PROMPT）
     //
-    // **loop 里一律用 truncate**，包括 summary 模式：循环内不可能再插一次模型调用
-    // 去摘要而不超事件预算。summary 的差异体现在两处：
-    // 1. 装配上下文时多带一份已有摘要（见 runLoopOnce 里的 summary 读取）；
-    // 2. 压缩丢掉的内容由 `stageSummary` 登记，交给 cron 异步生成摘要。
-    compaction:
-      config.context_compression === 'off'
-        ? { mode: 'off' as const, maxTokens: config.max_context_tokens }
-        : { mode: 'truncate' as const, maxTokens: config.max_context_tokens },
-    toolContext: {
-      db: ctx.db,
-      logger,
-      conversationId: message.conversation,
-      actorId: message.userId,
-      actorRole: message.memberRole ?? 'unknown',
-      scene: message.scene,
-      targetId: message.targetId,
-      runId,
-      stepId: `step-${runId}`,
+    // **人格提示词是追加，不是替换**（`personaPrompt` 单独传）：
+    // 基础提示词里的运行时约定（时间、会话、工具规范、回复格式）不能被丢掉，
+    // 否则配了人格之后模型就丢失回复约定、也不知道有工具了。
+    // 其他插件注册的提示词片段。读失败不该中断对话——这是增强，不是必需品。
+    // 注意它属于 system 的**稳定部分**：只要插件不改片段，前缀缓存就命中。
+    const fragmentBlock = hasCheckpointMessages
+      ? undefined
+      : buildFragmentBlock(await listActiveFragments(ctx.db).catch(() => []))
+
+    // 长期记忆上下文：仅在首次装配消息时按当前说话人与会话作用域做混合检索，
+    // 作为 `<long_term_memory>` 注入本轮 user 消息，不污染 system 前缀缓存、不写进历史行。
+    let memoryContext: string | undefined
+    if (
+      !hasCheckpointMessages &&
+      config.enable_memory &&
+      hasQueryableDb(ctx.db) &&
+      effectiveMessage.userId &&
+      effectiveMessage.userId !== 'scheduler'
+    ) {
+      const actor: MemoryActor = {
+        userId: effectiveMessage.userId,
+        userName: effectiveMessage.userName,
+        scene: effectiveMessage.scene,
+        targetId: effectiveMessage.targetId,
+        memberRole: effectiveMessage.memberRole ?? 'unknown',
+      }
+      const built = await getMemoryEngine()
+        .then((engine) =>
+          engine.buildPromptContext({
+            actor,
+            query: withQuotedText(effectiveMessage.text, effectiveMessage.quotedText),
+            ...(input.signal ? { signal: input.signal } : {}),
+          }),
+        )
+        .catch((err: unknown) => {
+          logger.debug('长期记忆检索跳过', { error: String(err) })
+          return null
+        })
+      if (built?.block) {
+        memoryContext = built.block
+      }
+    }
+
+    const messages = input.checkpoint?.messages ?? buildMessages(effectiveMessage, history, {
+      systemPrompt: config.system_prompt,
+      ...(persona.prompt ? { personaPrompt: persona.prompt } : {}),
       timezone: config.timezone,
-      allowDangerous: input.allowDangerous || message.allowDangerous,
-      ...(message.allowedDangerousTools?.length
-        ? { allowedDangerousTools: message.allowedDangerousTools }
-        : {}),
-      onAudit: config.enable_audit
-        ? async (entry) => {
-            await recordToolAudit(ctx.db, {
-              id: crypto.randomUUID(),
-              conversation: message.conversation,
-              runId,
-              toolName: entry.toolName,
-              argsJson: entry.inputJson,
-              ...(entry.outputJson ? { resultJson: entry.outputJson } : {}),
-              status: entry.status,
-              durationMs: entry.durationMs,
-            }).catch((error: unknown) => {
-              // 审计写失败不该影响对话
-              logger.warn('工具审计写入失败', { error: String(error) })
-            })
-          }
-        : undefined,
-    },
-  })
+      historyLimit: config.history_limit,
+      supportsVision: modelInfo?.capabilities.includes('image') ?? false,
+      toolNames: registry.list().map((tool) => tool.definition.name),
+      ...(fragmentBlock ? { pluginPrompts: [fragmentBlock] } : {}),
+      exposeSenderId: config.expose_sender_id,
+      exposeDatetime: config.expose_datetime,
+      ...(persona.beginDialogs.length ? { beginDialogs: persona.beginDialogs } : {}),
+      ...(skillCatalog.length ? { skillCatalog } : {}),
+      ...(activeSkill ? { activeSkill } : {}),
+      ...(memoryContext ? { memoryContext } : {}),
+      // 摘要只在 summary 模式下带：truncate / off 的用户不该多花一次 DO 读
+      ...(summary ? { summary } : {}),
+    })
+    // 正文可能经过 /skill 处理，且与展示用的 displayText 不同，必须保存首次装配值。
+    // 旧检查点没有这份记录时不补造，完成后仍沿用旧历史回放。
+    const historyInput = input.checkpoint
+      ? input.checkpoint.historyInput
+      : {
+          text: effectiveMessage.text,
+          ...(effectiveMessage.quotedText !== undefined ? { quotedText: effectiveMessage.quotedText } : {}),
+          scene: effectiveMessage.scene,
+          receivedAt: effectiveMessage.receivedAt,
+        }
+
+    return await runAgentLoop({
+      checkpoint: input.checkpoint,
+      onCheckpoint: async state => {
+        if (historyInput) state.historyInput = historyInput
+        await input.onCheckpoint?.(state)
+      },
+      deadline: input.deadline,
+      llm,
+      registry,
+      logger,
+      model,
+      messages,
+      maxModelSteps: config.max_model_steps,
+      maxToolCalls: config.max_tool_calls,
+      requestTimeoutMs: config.request_timeout_ms,
+      // 取消：signal 打断正在飞的模型调用，isCancelled 在每步开头问一次 DO。
+      // 两条都要有——只靠 signal 的话，abort 只发生在轮询器发现取消的那一刻，
+      // 而在那个 tick 之前到达的步仍会继续；只靠轮询的话，用户按 /stop 之后
+      // 还得等当前这次模型调用自己吐完（可能几十秒）。
+      ...(input.signal ? { signal: input.signal } : {}),
+      isCancelled: () => isRunCancelled(agent, runId, input.leaseId),
+      // 重试下沉到**单次模型调用**：loop 状态与已执行的工具都不重来。
+      retry: input.retry ?? { times: 1, delayMs: RETRY_DELAY_MS },
+      // 每步之前续租：单次 run 最坏 8 步 × 20 秒 = 160 秒，必然超过 LEASE_MS(90s)。
+      // 不续的话另一个执行者会在锁过期后接手同一个 run，用户收到两条回复。
+      onStep: () => renewLease(agent, runId, logger, input.leaseId),
+      // 压缩在 loop 内部每步前执行（工具结果会不断堆进 messages）。
+      //
+      // **loop 里一律用 truncate**，包括 summary 模式：循环内不可能再插一次模型调用
+      // 去摘要而不超事件预算。summary 的差异体现在两处：
+      // 1. 装配上下文时多带一份已有摘要（见 runLoopOnce 里的 summary 读取）；
+      // 2. 压缩丢掉的内容由 `stageSummary` 登记，交给 cron 异步生成摘要。
+      compaction:
+        config.context_compression === 'off'
+          ? { mode: 'off' as const, maxTokens: config.max_context_tokens }
+          : { mode: 'truncate' as const, maxTokens: config.max_context_tokens },
+      toolContext: {
+        db: ctx.db,
+        logger,
+        conversationId: message.conversation,
+        actorId: message.userId,
+        actorRole: message.memberRole ?? 'unknown',
+        scene: message.scene,
+        targetId: message.targetId,
+        runId,
+        stepId: `step-${runId}`,
+        timezone: config.timezone,
+        allowDangerous: input.allowDangerous || message.allowDangerous,
+        ...(message.allowedDangerousTools?.length
+          ? { allowedDangerousTools: message.allowedDangerousTools }
+          : {}),
+        onAudit: config.enable_audit
+          ? async (entry) => {
+              await recordToolAudit(ctx.db, {
+                id: crypto.randomUUID(),
+                conversation: message.conversation,
+                runId,
+                toolName: entry.toolName,
+                argsJson: entry.inputJson,
+                ...(entry.outputJson ? { resultJson: entry.outputJson } : {}),
+                status: entry.status,
+                durationMs: entry.durationMs,
+              }).catch((error: unknown) => {
+                // 审计写失败不该影响对话
+                logger.warn('工具审计写入失败', { error: String(error) })
+              })
+            }
+          : undefined,
+      },
+    })
+  } finally {
+    await mcpGateway?.close().catch(() => undefined)
+  }
 }
 
 /**
@@ -698,7 +756,59 @@ export async function executeRun(
         : {}),
     })
 
-    // 6. 统计（一天一行，不随消息数线性增长）
+    // 6. 长期记忆写入管道（显式「记住 / 偏好变更 / 忘掉」即时落库，其余进低频队列交给 cron）
+    if (
+      !outboundBlocked &&
+      config.enable_memory &&
+      hasQueryableDb(ctx.db) &&
+      message.userId &&
+      message.userId !== 'scheduler'
+    ) {
+      const mutatedByMemoryTool = result.toolTraces.some(
+        (trace) =>
+          (trace.name === 'memory.remember' ||
+            trace.name === 'memory.update' ||
+            trace.name === 'memory.forget') &&
+          trace.status === 'success',
+      )
+      await createMemoryEngineFromContext(ctx)
+        .then(async (engine) => {
+          if (mutatedByMemoryTool) {
+            await engine.store
+              .touchUser({
+                userId: message.userId,
+                ...(message.userName ? { displayName: message.userName } : {}),
+                scene: message.scene,
+              })
+              .catch(() => undefined)
+            return
+          }
+          const toolSummary = result.toolTraces.length
+            ? result.toolTraces.map((t) => `${t.name}:${t.status}`).join(', ')
+            : undefined
+          await engine.ingestCompletedTurn({
+            actor: {
+              userId: message.userId,
+              userName: message.userName,
+              scene: message.scene,
+              targetId: message.targetId,
+              memberRole: message.memberRole ?? 'unknown',
+            },
+            conversation: message.conversation,
+            userText: withQuotedText(message.text, message.quotedText),
+            ...(assistantContent ? { assistantText: assistantContent } : {}),
+            ...(toolSummary ? { toolSummary } : {}),
+            ...(message.passiveMessageId ? { messageId: message.passiveMessageId } : {}),
+            // 内联路径不在这里同步阻塞调 LLM 提取（仅入队或由 cron 低频批处理）
+            llm: null,
+          })
+        })
+        .catch((err: unknown) => {
+          logger.debug('长期记忆写入跳过', { error: String(err) })
+        })
+    }
+
+    // 7. 统计（一天一行，不随消息数线性增长）
     await bumpDailyStats(ctx.db, dayKey(config.timezone), {
       runs: 1,
       toolCalls: result.toolCalls,
@@ -816,6 +926,21 @@ export async function hasR2(ctx: PluginContext<AgentConfig>): Promise<boolean> {
  * 分开关关掉时，那组工具**根本不注册**——模型看不到它们，
  * 也就不会尝试调用后被权限拒绝（那样既费 token 又让模型困惑）。
  */
+export interface BuildRegistryExtras {
+  mcpGateway?: MCPGateway
+  getMemoryEngine?: () => Promise<MemoryEngine>
+}
+
+function hasQueryableDb(db: unknown): boolean {
+  if (!db || typeof db !== 'object') return false
+  const candidate = db as Record<string, unknown>
+  return (
+    typeof candidate['first'] === 'function' &&
+    typeof candidate['all'] === 'function' &&
+    typeof candidate['run'] === 'function'
+  )
+}
+
 export async function buildRegistry(
   ctx: PluginContext<AgentConfig>,
   config: AgentConfig,
@@ -831,6 +956,7 @@ export async function buildRegistry(
   invocation?: ToolInvocation | null,
   /** 明确开启的插件工具；管理目录仍展示所有项，运行时才应用。 */
   enabledTools: ReadonlySet<string> = new Set(),
+  extras?: BuildRegistryExtras,
 ): Promise<ToolRegistry> {
   if (!config.enable_tools) return createToolRegistry([])
 
@@ -871,8 +997,35 @@ export async function buildRegistry(
     tools.push(...createVfsTools(ctx.db, r2Ready ? ctx.r2 : undefined))
   }
 
+  if (config.enable_memory) {
+    const memoryEngineGetter =
+      extras?.getMemoryEngine ?? (() => createMemoryEngineFromContext(ctx))
+    tools.push(...createMemoryTools(memoryEngineGetter))
+  }
+
   // 目录和执行均由框架提供；凭据只在闭包中传递，不进入模型提示词。
   tools.push(...await loadFrameworkTools(ctx, invocation))
+
+  // 远程 MCP 工具：经过管理员配置授权后自动接入同一套 ToolRegistry 与权限层级。
+  if (config.enable_mcp && hasQueryableDb(ctx.db)) {
+    const gateway = extras?.mcpGateway ?? createMCPGateway({ db: ctx.db, logger: ctx.logger })
+    try {
+      const mcpTools = await gateway
+        .loadTools({
+          includeDisabledForCatalog: invocation === undefined,
+          autoDiscoverUntested: invocation !== undefined,
+        })
+        .catch((error: unknown) => {
+          ctx.logger.debug('加载 MCP 工具目录跳过', { error: String(error) })
+          return []
+        })
+      tools.push(...mcpTools)
+    } finally {
+      if (!extras?.mcpGateway) {
+        await gateway.close().catch(() => undefined)
+      }
+    }
+  }
 
   // 两道收窄，都在末尾统一做。**关掉是硬关**：工具根本不注册，
   // 模型看不到就不会尝试调用后被权限拒绝——那样既费 token 又让模型困惑。

@@ -61,6 +61,8 @@ let state = {
   bindings: [],
   tools: { list: [], disabled: [], enabled: [] },
   skills: [],
+  memory: {},
+  mcp: {},
   schedules: [],
   audits: [],
   stats: [],
@@ -154,7 +156,7 @@ function savePatch(patch, successMessage) {
       state.config.overriddenKeys = result.overriddenKeys ?? [...new Set([...(state.config.overriddenKeys ?? []), ...keys])]
       renderOverrideBadges()
       if (keys.includes('personas')) renderDefaultPersonaSelect(draftPersonas)
-      if (keys.some((key) => ['enable_tools', 'enable_skills', 'enable_schedule', 'enable_vfs'].includes(key))) await load()
+      if (keys.some((key) => ['enable_tools', 'enable_skills', 'enable_schedule', 'enable_vfs', 'enable_memory', 'enable_mcp'].includes(key))) await load()
       if (successMessage) notify(successMessage, 'success')
       return true
     } catch (e) {

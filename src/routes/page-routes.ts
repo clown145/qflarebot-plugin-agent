@@ -21,6 +21,8 @@ import { readConfigOverride } from '../runtime-config.js'
 import { resolveConfig } from '../effective-config.js'
 import { PAGE_HTML } from '../page.js'
 import { formatLocal } from './format.js'
+import { buildMemoryAdminSnapshot } from './memory-routes.js'
+import { buildMcpAdminSnapshot } from './mcp-routes.js'
 
 export function createPageRoutesPage(): Route<AgentConfig>[] {
   return [
@@ -56,16 +58,21 @@ export function createPageRoutesPage(): Route<AgentConfig>[] {
         const overrideKeys = override ? Object.keys(override) : []
 
         // 几块数据互不依赖，并行取；任何一块失败都不该让整页挂掉
-        const [stats, schedules, audits, bindings, toolSettings, skillList] = await Promise.all([
-          listDailyStats(ctx.db, 14).catch(() => []),
-          listAllSchedules(ctx.db, 50).catch(() => []),
-          config.enable_audit ? listToolAudit(ctx.db, 30).catch(() => []) : Promise.resolve([]),
-          listPersonaBindings(ctx.db, 50).catch(() => []),
-          getToolSettings(ctx.db).catch(() => ({
-            disabled: [] as string[], enabled: [] as string[], config: {},
-          })),
-          listSkills(ctx.db).catch(() => []),
-        ])
+        const [stats, schedules, audits, bindings, toolSettings, skillList, memorySnapshot, mcpSnapshot] =
+          await Promise.all([
+            listDailyStats(ctx.db, 14).catch(() => []),
+            listAllSchedules(ctx.db, 50).catch(() => []),
+            config.enable_audit ? listToolAudit(ctx.db, 30).catch(() => []) : Promise.resolve([]),
+            listPersonaBindings(ctx.db, 50).catch(() => []),
+            getToolSettings(ctx.db).catch(() => ({
+              disabled: [] as string[],
+              enabled: [] as string[],
+              config: {},
+            })),
+            listSkills(ctx.db).catch(() => []),
+            buildMemoryAdminSnapshot(ctx, config.timezone).catch(() => null),
+            buildMcpAdminSnapshot(ctx, config.timezone).catch(() => null),
+          ])
 
         // 工具栏要**未过滤**的完整列表：关掉的工具也得出现，否则页面上
         // 再也点不到「重新开启」。这里只建目录，r2 探测用 false 代替——
@@ -122,6 +129,8 @@ export function createPageRoutesPage(): Route<AgentConfig>[] {
           // 技能目录。页面只列 id/name/description；正文按需用 /api/skills/:id 取，
           // 避免一次把所有 SKILL.md（可能各几十 KB）全拖到页面上。
           skills: skillList,
+          ...(memorySnapshot ? { memory: memorySnapshot } : {}),
+          ...(mcpSnapshot ? { mcp: mcpSnapshot } : {}),
         })
       },
     },

@@ -27,6 +27,8 @@ export function validateConfigField(
     'enable_vfs',
     'enable_schedule',
     'enable_skills',
+    'enable_memory',
+    'enable_mcp',
     'enable_audit',
     'show_typing',
     'friend_needs_wake_prefix',

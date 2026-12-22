@@ -31,6 +31,8 @@ import { createPageRoutesPage } from './routes/page-routes.js'
 import { createSettingsRoutes } from './routes/settings-routes.js'
 import { createToolsRoutes } from './routes/tools-routes.js'
 import { createSkillsRoutes } from './routes/skills-routes.js'
+import { createMemoryRoutes } from './routes/memory-routes.js'
+import { createMcpRoutes } from './routes/mcp-routes.js'
 
 export function createPageRoutes(): Route<AgentConfig>[] {
   return [
@@ -38,5 +40,7 @@ export function createPageRoutes(): Route<AgentConfig>[] {
     ...createSettingsRoutes(),
     ...createToolsRoutes(),
     ...createSkillsRoutes(),
+    ...createMemoryRoutes(),
+    ...createMcpRoutes(),
   ]
 }

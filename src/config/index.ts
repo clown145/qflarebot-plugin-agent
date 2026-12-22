@@ -125,6 +125,12 @@ export interface AgentConfig {
    */
   enable_skills: boolean
 
+  /** 长期记忆引擎开关（跨会话记忆提取、检索、去重与上下文注入） */
+  enable_memory: boolean
+
+  /** 远程 MCP Gateway 开关（Streamable HTTP 工具自动发现与调用） */
+  enable_mcp: boolean
+
   /** 是否把工具调用记进 D1（排障用，吃额度，默认关） */
   enable_audit: boolean
 
@@ -247,6 +253,8 @@ export const defaultConfig: AgentConfig = {
   enable_vfs: true,
   enable_schedule: false,
   enable_skills: false,
+  enable_memory: true,
+  enable_mcp: true,
   enable_audit: false,
   show_typing: true,
   isolate_sessions: false,
@@ -332,6 +340,20 @@ export const configSchema = {
       description:
         '模型可以在对话里用 `/skill <id> <任务>` 激活技能。目录每轮只占几行，技能正文只在激活时载入',
       default: defaultConfig.enable_skills,
+    },
+    enable_memory: {
+      type: 'boolean',
+      title: '启用长期记忆',
+      description:
+        '基于 D1 + 向量索引记住跨会话的用户喜好、事实、事件与人物关系，并严格隔离私聊与群聊隐私作用域',
+      default: defaultConfig.enable_memory,
+    },
+    enable_mcp: {
+      type: 'boolean',
+      title: '启用 MCP 服务网关',
+      description:
+        '允许连接管理员配置的远程 Streamable HTTP MCP 服务，自动发现工具并交给模型自主调用',
+      default: defaultConfig.enable_mcp,
     },
     enable_audit: {
       type: 'boolean',
