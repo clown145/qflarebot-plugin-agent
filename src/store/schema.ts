@@ -490,4 +490,85 @@ export const SCHEMA_STATEMENTS = [
      updated_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS {chunk_vectors_scope_idx} ON {chunk_vectors}(scope_type, scope_id)`,
+
+  // ================================================================
+  // 小满 Artifact Engine V1.0：文件元数据、版本、任务与交付幂等账本
+  // ================================================================
+
+  // 1. 文件权威主表（严格绑定 user_id 隔离）
+  `CREATE TABLE IF NOT EXISTS {artifacts} (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     conversation_id TEXT NOT NULL,
+     filename TEXT NOT NULL,
+     format TEXT NOT NULL,
+     mime_type TEXT NOT NULL,
+     r2_key TEXT NOT NULL,
+     file_size INTEGER NOT NULL,
+     checksum TEXT NOT NULL,
+     current_version INTEGER NOT NULL DEFAULT 1,
+     status TEXT NOT NULL DEFAULT 'ready',
+     expires_at INTEGER,
+     metadata_json TEXT NOT NULL DEFAULT '{}',
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifacts_user_idx} ON {artifacts}(user_id, status, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS {artifacts_conv_idx} ON {artifacts}(conversation_id, status, updated_at)`,
+
+  // 2. 文件不可变版本历史表
+  `CREATE TABLE IF NOT EXISTS {artifact_versions} (
+     id TEXT PRIMARY KEY,
+     artifact_id TEXT NOT NULL,
+     version INTEGER NOT NULL,
+     r2_key TEXT NOT NULL,
+     file_size INTEGER NOT NULL,
+     checksum TEXT NOT NULL,
+     change_summary TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifact_versions_art_idx} ON {artifact_versions}(artifact_id, version)`,
+
+  // 3. 文件生成/编辑/转换/质检任务与耗时基准审计表
+  `CREATE TABLE IF NOT EXISTS {artifact_jobs} (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     conversation_id TEXT NOT NULL DEFAULT '',
+     artifact_id TEXT,
+     operation TEXT NOT NULL,
+     status TEXT NOT NULL,
+     duration_ms INTEGER NOT NULL DEFAULT 0,
+     metrics_json TEXT NOT NULL DEFAULT '{}',
+     error_message TEXT,
+     started_at INTEGER NOT NULL,
+     completed_at INTEGER
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifact_jobs_user_idx} ON {artifact_jobs}(user_id, started_at)`,
+
+  // 4. QQ 文件交付幂等防重与状态记录表
+  `CREATE TABLE IF NOT EXISTS {artifact_deliveries} (
+     delivery_key TEXT PRIMARY KEY,
+     artifact_id TEXT NOT NULL,
+     version INTEGER NOT NULL,
+     user_id TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     scene TEXT NOT NULL,
+     run_id TEXT NOT NULL,
+     status TEXT NOT NULL,
+     message_id TEXT,
+     file_size INTEGER NOT NULL DEFAULT 0,
+     duration_ms INTEGER NOT NULL DEFAULT 0,
+     error_message TEXT,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifact_deliveries_time_idx} ON {artifact_deliveries}(created_at)`,
+
+  // 5. 未绑定 R2 的本地/轻量部署内联二进制暂存兜底表（绑定 R2 时优先走 R2）
+  `CREATE TABLE IF NOT EXISTS {artifact_inline_blobs} (
+     r2_key TEXT PRIMARY KEY,
+     data_base64 TEXT NOT NULL,
+     content_type TEXT NOT NULL,
+     byte_size INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
 ] as const
