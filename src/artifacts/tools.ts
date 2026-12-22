@@ -24,6 +24,7 @@ import type {
 import type { MessageAttachment } from '../types.js'
 import { base64ToUint8 } from './binary.js'
 import { DEFAULT_MAX_ARTIFACT_BYTES } from './security.js'
+import type { ArtifactDelivery } from './delivery.js'
 import type { ArtifactService } from './service.js'
 import {
   ARTIFACT_FORMATS,
@@ -67,8 +68,33 @@ const CONVERTER_CONFIG_FIELDS: ToolConfigField[] = [
   },
 ]
 
+const DELIVERY_CONFIG_FIELDS: ToolConfigField[] = [
+  {
+    key: 'deliveryEngineUrl',
+    label: 'Xiaoman Delivery Engine 服务地址',
+    type: 'url',
+    placeholder: 'https://download.xizimist.com',
+    hint: '独立部署的 Xiaoman Delivery Worker 地址（私有 R2 + D1 + 256-bit 短期分享入口）；留空则默认走 QQ 原生文件直传。',
+  },
+  {
+    key: 'deliveryApiKey',
+    label: 'Delivery Engine API Key',
+    type: 'secret',
+    placeholder: 'Bearer 交付调用密钥',
+    hint: '对应 Delivery Worker 的 DELIVERY_API_KEYS 密钥。',
+  },
+  {
+    key: 'deliveryMode',
+    label: '文件交付策略',
+    type: 'text',
+    placeholder: 'delivery-link | hybrid | qq-file',
+    hint: 'delivery-link=统一发送安全下载入口 /s/<token>；hybrid=小文件直传、大文件或异常自动切换下载链接；qq-file=仅 QQ 富媒体直传。',
+  },
+]
+
 export interface CreateArtifactToolsOptions {
   getService: () => Promise<ArtifactService> | ArtifactService
+  getDelivery?: () => Promise<ArtifactDelivery> | ArtifactDelivery
   botAdmins?: readonly string[]
   /** 允许在集成测试中替换附件下载的 fetch 实现 */
   fetchImpl?: typeof fetch
@@ -860,20 +886,49 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
     // ================================================================
     {
       source: ARTIFACT_SOURCE,
+      configFields: DELIVERY_CONFIG_FIELDS,
       definition: {
         name: 'artifact.export',
-        title: '发送或重新导出受管文件到 QQ',
-        description: '校验归属权限与文件完整性后，将指定受管文件（或历史版本）通过 QQ 发送给当前用户。',
+        title: '交付受管文件或管理下载分享链接',
+        description:
+          '将指定受管文件发送到当前 QQ 会话，或通过 Xiaoman Delivery Engine 重新生成下载链接 (action="regenerate_link")、撤销分享链接 (action="revoke_link")、查询交付状态 (action="delivery_status")。',
         inputSchema: {
           type: 'object',
           required: ['artifactId'],
           additionalProperties: false,
           properties: {
-            artifactId: { type: 'string', description: '要发送的受管文件 ID。' },
+            artifactId: { type: 'string', description: '受管文件 ID。' },
+            action: {
+              type: 'string',
+              enum: ['export', 'regenerate_link', 'revoke_link', 'delivery_status'],
+              description: '操作类型：export（默认，发送文件或下载链接）、regenerate_link（重新生成 256-bit 下载链接）、revoke_link（撤销分享链接）、delivery_status（查询文件在交付中心的状态）。',
+            },
             version: {
               type: 'integer',
               minimum: 1,
               description: '可选：指定导出的历史版本号，缺省发送最新版本。',
+            },
+            ttlSeconds: {
+              type: 'integer',
+              minimum: 60,
+              description: '可选：重新生成下载链接时的有效期（秒，默认 86400 = 24 小时）。',
+            },
+            maxDownloads: {
+              type: 'integer',
+              minimum: 1,
+              description: '可选：重新生成下载链接时的最大下载授权次数。',
+            },
+            revokeExisting: {
+              type: 'boolean',
+              description: '可选：重新生成下载链接时是否同时撤销旧链接，默认 false。',
+            },
+            shareId: {
+              type: 'string',
+              description: '可选：撤销指定分享记录 ID（shr_xxx）。',
+            },
+            token: {
+              type: 'string',
+              description: '可选：撤销指定分享 Token。',
             },
             caption: { type: 'string', description: '可选：随文件发出的说明文本。' },
           },
@@ -888,12 +943,75 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
           const raw = (context.input ?? {}) as Record<string, unknown>
           const artifactId = typeof raw['artifactId'] === 'string' ? raw['artifactId'].trim() : ''
           if (!artifactId) return failResult('invalid_input', 'artifactId 不能为空')
+          const action = typeof raw['action'] === 'string' ? raw['action'].trim() : 'export'
           const version =
             typeof raw['version'] === 'number' ? Math.max(1, Math.trunc(raw['version'])) : undefined
           const caption = typeof raw['caption'] === 'string' ? raw['caption'].trim() : undefined
 
           const service = await options.getService()
           const actor = toArtifactActor(context, options.botAdmins)
+
+          if (action !== 'export') {
+            if (!options.getDelivery) {
+              return failResult('delivery_engine_unavailable', '当前环境未挂载 Delivery Engine 接口')
+            }
+            const delivery = await options.getDelivery()
+            if (!delivery.hasDeliveryEngine()) {
+              return failResult('delivery_engine_unconfigured', '尚未配置 Xiaoman Delivery Engine 服务地址或密钥')
+            }
+            if (action === 'regenerate_link') {
+              const ttlSeconds =
+                typeof raw['ttlSeconds'] === 'number' ? Math.trunc(raw['ttlSeconds']) : undefined
+              const maxDownloads =
+                typeof raw['maxDownloads'] === 'number' ? Math.trunc(raw['maxDownloads']) : undefined
+              const regenerated = await delivery.regenerateDownloadLink({
+                actor,
+                artifactId,
+                ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+                ...(maxDownloads !== undefined ? { maxDownloads } : {}),
+                revokeExisting: raw['revokeExisting'] === true,
+              })
+              return {
+                status: 'success',
+                output: {
+                  action: 'regenerate_link',
+                  artifactId,
+                  ...regenerated,
+                },
+              }
+            }
+            if (action === 'revoke_link') {
+              const token = typeof raw['token'] === 'string' ? raw['token'].trim() : undefined
+              const shareId = typeof raw['shareId'] === 'string' ? raw['shareId'].trim() : undefined
+              const revoked = await delivery.revokeDownloadLink({
+                actor,
+                artifactId,
+                ...(token ? { token } : {}),
+                ...(shareId ? { shareId } : {}),
+              })
+              return {
+                status: 'success',
+                output: {
+                  action: 'revoke_link',
+                  artifactId,
+                  share: revoked,
+                },
+              }
+            }
+            if (action === 'delivery_status') {
+              const status = await delivery.queryDeliveryStatus({ actor, artifactId })
+              return {
+                status: 'success',
+                output: {
+                  action: 'delivery_status',
+                  artifactId,
+                  ...status,
+                },
+              }
+            }
+            return failResult('invalid_action', `不支持的 action: ${action}`)
+          }
+
           // 先核验所有权、有效期及底层存储可读
           const loaded = await service.loadOwnedBinary(actor, artifactId, version)
 

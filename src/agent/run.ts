@@ -51,12 +51,14 @@ import {
   type SkillRuntimeSessionState,
 } from '../skills/index.js'
 import {
+  XiaomanDeliveryClient,
   applyArtifactMigrations,
   createArtifactEngine,
   createArtifactTools,
   type ArtifactConverterConfig,
   type ArtifactEngineBundle,
   type ArtifactFormat,
+  type DeliveryMode,
 } from '../artifacts/index.js'
 import { buildFragmentBlock, listActiveFragments } from '../prompt-fragments.js'
 import { loadFrameworkTools } from './plugin-tool-adapter.js'
@@ -222,8 +224,16 @@ async function runLoopOnce(input: {
 
   let cachedArtifactEngine: Promise<ArtifactEngineBundle> | undefined
   const converterConfig = extractConverterToolConfig(toolSettings?.config ?? {})
+  const deliveryToolConfig = extractDeliveryToolConfig(toolSettings?.config ?? {})
   const getArtifactEngine = (): Promise<ArtifactEngineBundle> => {
-    cachedArtifactEngine ??= ensureArtifactEngineReady(ctx, r2Ready, logger, converterConfig)
+    cachedArtifactEngine ??= ensureArtifactEngineReady(
+      ctx,
+      r2Ready,
+      logger,
+      converterConfig,
+      undefined,
+      deliveryToolConfig,
+    )
     return cachedArtifactEngine
   }
 
@@ -742,10 +752,10 @@ export async function executeRun(
       }
       await checkCancelled()
 
-      // 受管 Artifact 文件统一走 `ArtifactDelivery`（权限核验 + 7天过期校验 + 15MB大小限制 + 幂等防重 + 超时重试 + 绝不暴露公开R2链接）
+      // 受管 Artifact 文件统一走 `ArtifactDelivery`（支持独立 Delivery Engine 安全链接 `/s/<token>` 交付及 QQ 原生富媒体文件交付）
       if (item.artifactId) {
-        if (!reply.media || !hasQueryableDb(ctx.db)) {
-          logger.warn('回复通道不支持受管文件富媒体交付', {
+        if (!hasQueryableDb(ctx.db)) {
+          logger.warn('数据库不可查询，无法交付受管文件', {
             artifactId: item.artifactId,
             filename: item.filename,
           })
@@ -757,13 +767,27 @@ export async function executeRun(
         }
         if (!deliveryArtifactEngine) {
           const r2Ok = await hasR2(ctx)
+          const toolSettingsForDelivery = await getToolSettings(ctx.db).catch(() => undefined)
+          const dlvCfg = extractDeliveryToolConfig(toolSettingsForDelivery?.config ?? {})
           deliveryArtifactEngine = await ensureArtifactEngineReady(
             ctx,
             r2Ok,
             logger,
             undefined,
             deps.retryDelayMs ?? 200,
+            dlvCfg,
           )
+        }
+        if (!reply.media && !deliveryArtifactEngine.delivery.hasDeliveryEngine()) {
+          logger.warn('回复通道不支持受管文件富媒体交付且未配置 Delivery Engine', {
+            artifactId: item.artifactId,
+            filename: item.filename,
+          })
+          failedMediaCount += 1
+          failedMediaDetails.push(
+            `文件 "${item.filename ?? item.artifactId}" 无法在当前回复通道发送`,
+          )
+          continue
         }
         const delivered = await deliveryArtifactEngine.delivery.deliver({
           actor: {
@@ -777,7 +801,8 @@ export async function executeRun(
           artifactId: item.artifactId,
           ...(item.artifactVersion !== undefined ? { version: item.artifactVersion } : {}),
           ...(item.caption ? { caption: item.caption } : {}),
-          sendMedia: (mediaPayload) => reply.media!(mediaPayload),
+          ...(reply.media ? { sendMedia: (mediaPayload) => reply.media!(mediaPayload) } : {}),
+          sendText: (text) => reply(text),
         })
         if (delivered.ok) {
           replied = true
@@ -1118,12 +1143,39 @@ function extractConverterToolConfig(
   }
 }
 
+interface ExtractedDeliveryToolConfig {
+  deliveryClient?: XiaomanDeliveryClient
+  deliveryMode?: DeliveryMode
+}
+
+function extractDeliveryToolConfig(
+  toolConfig: Record<string, Record<string, string>>,
+): ExtractedDeliveryToolConfig {
+  const raw = toolConfig['artifact.export'] ?? {}
+  const baseUrl = raw['deliveryEngineUrl']?.trim()
+  const apiKey = raw['deliveryApiKey']?.trim()
+  const modeRaw = raw['deliveryMode']?.trim()
+  const deliveryMode: DeliveryMode | undefined =
+    modeRaw === 'delivery-link' || modeRaw === 'hybrid' || modeRaw === 'qq-file'
+      ? modeRaw
+      : undefined
+
+  if (!baseUrl || !apiKey) {
+    return deliveryMode ? { deliveryMode } : {}
+  }
+  return {
+    deliveryClient: new XiaomanDeliveryClient({ baseUrl, apiKey }),
+    ...(deliveryMode ? { deliveryMode } : {}),
+  }
+}
+
 export async function ensureArtifactEngineReady(
   ctx: PluginContext<AgentConfig>,
   r2Ready: boolean,
   logger: Logger,
   converterConfig?: ArtifactConverterConfig,
   deliveryRetryDelayMs?: number,
+  deliveryToolConfig?: ExtractedDeliveryToolConfig,
 ): Promise<ArtifactEngineBundle> {
   const dbObj = ctx.db as unknown as object
   if (
@@ -1141,6 +1193,8 @@ export async function ensureArtifactEngineReady(
     logger,
     ...(converterConfig ? { converterConfig } : {}),
     ...(deliveryRetryDelayMs !== undefined ? { deliveryRetryDelayMs } : {}),
+    ...(deliveryToolConfig?.deliveryClient ? { deliveryClient: deliveryToolConfig.deliveryClient } : {}),
+    ...(deliveryToolConfig?.deliveryMode ? { deliveryMode: deliveryToolConfig.deliveryMode } : {}),
   })
 }
 
@@ -1233,12 +1287,14 @@ export async function buildRegistry(
 
   if (config.enable_artifacts) {
     const converterCfg = extractConverterToolConfig(toolConfig)
+    const deliveryCfg = extractDeliveryToolConfig(toolConfig)
     const artifactEngineGetter =
       extras?.getArtifactEngine ??
-      (() => ensureArtifactEngineReady(ctx, r2Ready, ctx.logger, converterCfg))
+      (() => ensureArtifactEngineReady(ctx, r2Ready, ctx.logger, converterCfg, undefined, deliveryCfg))
     tools.push(
       ...createArtifactTools({
         getService: async () => (await artifactEngineGetter()).service,
+        getDelivery: async () => (await artifactEngineGetter()).delivery,
         botAdmins: ctx.botAdmins ?? [],
       }),
     )

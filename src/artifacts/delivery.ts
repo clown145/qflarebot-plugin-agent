@@ -1,22 +1,26 @@
 /**
- * Xiaoman Artifact Engine V1.0 — 统一 QQ 文件交付系统 (`ArtifactDelivery`)
+ * Xiaoman Artifact Engine V1.0 + Delivery Engine V1.0 — 统一 QQ 文件交付适配器 (`ArtifactDelivery`)
  *
- * 严格落实任务书 3.4 & 第八节要求：
- * 1. 不暴露任何公开 R2 URL，也不假设 QQ 平台支持直接拉取远程私有地址；
- * 2. 通过 `ArtifactService.loadOwnedBinary` 读取经用户权限与 7 天有效期核验的文件二进制内容，
- *    在投递瞬间编码为 Base64 并调用现有 QFlareBot `reply.media({ type: 'file', base64, filename, caption })`
- *    （底层走 QQ 官方 V2 富媒体文件上传 `POST /v2/{groups|users}/{id}/files` `file_type: 4` + `msg_type: 7`）；
- * 3. 全面处理边界故障：
- *    - **QQ 平台文件大小限制**（默认 15 MB 上限，超限返回可读说明并落账本）；
- *    - **场景兼容性核验**（`group` / `c2c` 原生支持文件富媒体，其他场景优雅反馈）；
- *    - **重复发送防护**（基于 `runId + artifactId + version + scene + targetId` 的幂等键写入 `{artifact_deliveries}`）；
- *    - **网络超时与瞬时上传失败重试**（单次上传限时 + 最多 1 次瞬时退避重试）；
- *    - **文件过期与权限校验**（超过 7 天保留期或非本人文件拒绝投递）；
- *    - **临时文件及时清理**（投递结束后清理 `temp/{runId}/` 下的临时缓冲对象）。
+ * 同时支持三种解耦交付模式：
+ * 1. `qq-file`（默认向后兼容模式）：通过 QFlareBot `reply.media` 发送 QQ V2 原生富媒体文件（≤ 15 MB）；
+ * 2. `delivery-link`（独立 Delivery Engine 模式）：将已生成且通过质检的文件推送至独立私有 R2 + D1
+ *    `XiaomanDeliveryClient`，创建 256-bit 防扫描分享入口 `https://download.xizimist.com/s/<token>` 发送到 QQ 私聊/群聊；
+ * 3. `hybrid`（混合增强模式）：≤ 15 MB 优先走 QQ 原生文件直发，若文件超过 15 MB 或原生富媒体通道受限/失败，
+ *    自动无缝切换至 `XiaomanDeliveryClient` 签发统一下载链接入口。
+ *
+ * 同时提供下载链接重签发 (`regenerateDownloadLink`)、撤销 (`revokeDownloadLink`) 与状态查询 (`queryDeliveryStatus`) 接口。
  */
 import type { Logger } from '@qqbot/sdk'
 import type { OutboundMedia } from '../tools/types.js'
 import { uint8ToBase64 } from './binary.js'
+import {
+  formatQQDeliveryLinkCard,
+  type DeliveredShareReceipt,
+  type DeliveryFileStatusDetail,
+  type DeliveryMode,
+  type DeliveryRemoteShareInfo,
+  type XiaomanDeliveryClient,
+} from './delivery-client.js'
 import type { ArtifactService } from './service.js'
 import type { ArtifactActor, ArtifactDeliveryRecord, ArtifactRecord } from './types.js'
 
@@ -30,10 +34,14 @@ export interface ArtifactMediaSender {
   (item: OutboundMedia): Promise<boolean>
 }
 
+export interface ArtifactTextSender {
+  (text: string): Promise<boolean>
+}
+
 export interface ArtifactDeliveryOptions {
   service: ArtifactService
   logger?: Logger
-  /** 单文件大小上限（字节，默认 15 MB） */
+  /** 单文件 QQ 直传大小上限（字节，默认 15 MB） */
   maxFileBytes?: number
   /** 单次 QQ 文件上传+发送超时（毫秒，默认 20000） */
   timeoutMs?: number
@@ -41,6 +49,10 @@ export interface ArtifactDeliveryOptions {
   maxRetries?: number
   /** 重试退避间隔（毫秒，默认 600；测试可传 0） */
   retryDelayMs?: number
+  /** 可选：独立部署的 Xiaoman Delivery Engine 客户端 */
+  deliveryClient?: XiaomanDeliveryClient
+  /** 交付模式：配置了 deliveryClient 时默认 `delivery-link`，未配置时默认 `qq-file` */
+  deliveryMode?: DeliveryMode
 }
 
 export interface ArtifactDeliveryOutcome {
@@ -50,6 +62,7 @@ export interface ArtifactDeliveryOutcome {
   version?: number
   fileSize?: number
   durationMs: number
+  deliveryShare?: DeliveredShareReceipt
   errorCode?:
     | 'file_too_large'
     | 'scene_unsupported'
@@ -67,6 +80,8 @@ export class ArtifactDelivery {
   private readonly timeoutMs: number
   private readonly maxRetries: number
   private readonly retryDelayMs: number
+  private readonly deliveryClient: XiaomanDeliveryClient | undefined
+  private readonly deliveryMode: DeliveryMode
 
   constructor(options: ArtifactDeliveryOptions) {
     this.service = options.service
@@ -75,6 +90,13 @@ export class ArtifactDelivery {
     this.timeoutMs = options.timeoutMs ?? 20_000
     this.maxRetries = Math.max(0, Math.min(2, options.maxRetries ?? 1))
     this.retryDelayMs = Math.max(0, options.retryDelayMs ?? 600)
+    this.deliveryClient = options.deliveryClient
+    this.deliveryMode =
+      options.deliveryMode ?? (options.deliveryClient ? 'delivery-link' : 'qq-file')
+  }
+
+  hasDeliveryEngine(): boolean {
+    return Boolean(this.deliveryClient)
   }
 
   /**
@@ -91,14 +113,15 @@ export class ArtifactDelivery {
   }
 
   /**
-   * 将受管 Artifact 交付到 QQ 会话。
+   * 将受管 Artifact 交付到 QQ 会话（支持 Delivery Engine 安全链接入口或 QQ 原生富媒体文件）。
    */
   async deliver(input: {
     actor: ArtifactActor
     artifactId: string
     version?: number
     caption?: string
-    sendMedia: ArtifactMediaSender
+    sendMedia?: ArtifactMediaSender
+    sendText?: ArtifactTextSender
   }): Promise<ArtifactDeliveryOutcome> {
     const startedAt = Date.now()
     const runId = input.actor.runId ?? 'manual'
@@ -142,8 +165,32 @@ export class ArtifactDelivery {
         }
       }
 
-      // 3. 校验会话场景是否支持 QQ V2 富媒体文件发送
-      if (!QQ_FILE_SUPPORTED_SCENES.has(input.actor.scene)) {
+      // 3. 若启用了独立 Delivery Engine (`delivery-link` 模式，或 `hybrid` 下超大文件/无媒体通道)
+      const preferLink =
+        Boolean(this.deliveryClient) &&
+        Boolean(input.sendText) &&
+        (this.deliveryMode === 'delivery-link' ||
+          (this.deliveryMode === 'hybrid' &&
+            (!input.sendMedia ||
+              !QQ_FILE_SUPPORTED_SCENES.has(input.actor.scene) ||
+              bytes.byteLength > this.maxFileBytes)))
+
+      if (preferLink && this.deliveryClient && input.sendText) {
+        return await this.deliverViaLinkInternal({
+          actor: input.actor,
+          artifact,
+          version,
+          bytes,
+          deliveryKey,
+          runId,
+          startedAt,
+          caption: input.caption,
+          sendText: input.sendText,
+        })
+      }
+
+      // 4. 校验会话场景是否支持 QQ V2 富媒体文件发送
+      if (!QQ_FILE_SUPPORTED_SCENES.has(input.actor.scene) || !input.sendMedia) {
         const errorMessage = `当前会话场景（${input.actor.scene}）暂不支持 QQ 原生文件直传，请在私聊或群聊中获取文件`
         await this.recordDelivery({
           deliveryKey,
@@ -167,7 +214,7 @@ export class ArtifactDelivery {
         }
       }
 
-      // 4. 校验 QQ 平台文件大小上限
+      // 5. 校验 QQ 平台文件大小上限
       if (bytes.byteLength > this.maxFileBytes) {
         const mb = (bytes.byteLength / (1024 * 1024)).toFixed(2)
         const maxMb = (this.maxFileBytes / (1024 * 1024)).toFixed(0)
@@ -194,7 +241,7 @@ export class ArtifactDelivery {
         }
       }
 
-      // 5. 现场编码 Base64 并调用 QQ 文件发送通道（支持超时保护与瞬时重试）
+      // 6. 现场编码 Base64 并调用 QQ 文件发送通道（支持超时保护与瞬时重试）
       const base64 = uint8ToBase64(bytes)
       const mediaPayload: OutboundMedia = {
         type: 'file',
@@ -249,6 +296,24 @@ export class ArtifactDelivery {
         }
       }
 
+      // 6b. Hybrid 兜底：若 QQ 富媒体上传失败且配置了独立 Delivery Engine，则降级签发安全下载链接入口
+      if (this.deliveryMode === 'hybrid' && this.deliveryClient && input.sendText) {
+        this.logger?.info('QQ 原生文件直传失败，自动切换至 Delivery Engine 安全链接交付', {
+          artifactId: artifact.id,
+        })
+        return await this.deliverViaLinkInternal({
+          actor: input.actor,
+          artifact,
+          version,
+          bytes,
+          deliveryKey,
+          runId,
+          startedAt,
+          caption: input.caption,
+          sendText: input.sendText,
+        })
+      }
+
       const durationMs = Date.now() - startedAt
       await this.recordDelivery({
         deliveryKey,
@@ -281,11 +346,318 @@ export class ArtifactDelivery {
         errorMessage: msg,
       }
     } finally {
-      // 6. 尽力清理本次 run 关联的临时对象缓冲（若有）
+      // 7. 尽力清理本次 run 关联的临时对象缓冲（若有）
       if (runId && runId !== 'manual') {
         await this.service.storage.deleteByPrefix(`temp/${runId}/`).catch(() => 0)
       }
     }
+  }
+
+  /**
+   * 仅上传到独立 Delivery Engine 并签发统一下载链接（供工具或 API 主动调用）。
+   */
+  async publishToDeliveryEngine(input: {
+    actor: ArtifactActor
+    artifactId: string
+    version?: number
+    shareTtlSeconds?: number
+    maxDownloads?: number | null
+  }): Promise<DeliveredShareReceipt> {
+    if (!this.deliveryClient) {
+      throw new Error('尚未配置 Xiaoman Delivery Engine 服务地址或 API Key')
+    }
+    const loaded = await this.service.loadOwnedBinary(
+      {
+        userId: input.actor.userId,
+        ...(input.actor.isBotAdmin !== undefined ? { isBotAdmin: input.actor.isBotAdmin } : {}),
+      },
+      input.artifactId,
+      input.version,
+    )
+    const verRecord = await this.service.metadataStore.getVersion(
+      loaded.artifact.id,
+      loaded.version,
+    )
+    const sha256 = verRecord?.checksum ?? loaded.artifact.checksum
+    const sourceChannel =
+      input.actor.scene === 'group'
+        ? 'qq_group'
+        : input.actor.scene === 'c2c'
+          ? 'qq_c2c'
+          : 'api'
+
+    const receipt = await this.deliveryClient.ingestAndCreateShare({
+      ownerId: input.actor.userId,
+      filename: loaded.artifact.filename,
+      format: loaded.artifact.format,
+      mimeType: loaded.artifact.mimeType,
+      bytes: loaded.bytes,
+      sha256,
+      conversationId: input.actor.conversationId,
+      ...(input.actor.runId ? { taskId: input.actor.runId } : {}),
+      sourceChannel,
+      ...(input.shareTtlSeconds !== undefined ? { shareTtlSeconds: input.shareTtlSeconds } : {}),
+      ...(input.maxDownloads !== undefined ? { maxDownloads: input.maxDownloads } : {}),
+    })
+
+    await this.saveRemoteMapping(loaded.artifact, receipt.deliveryFileId, receipt.shareId)
+    return receipt
+  }
+
+  /**
+   * 为已交付至 Delivery Engine 的文件重新生成新的 256-bit 下载链接（若尚未同步则自动补传登记）。
+   */
+  async regenerateDownloadLink(input: {
+    actor: ArtifactActor
+    artifactId: string
+    ttlSeconds?: number
+    maxDownloads?: number | null
+    revokeExisting?: boolean
+  }): Promise<{
+    deliveryFileId: string
+    shareId: string
+    sharePageUrl: string
+    directDownloadUrl: string
+    expiresAt: number
+    maxDownloads: number | null
+  }> {
+    if (!this.deliveryClient) {
+      throw new Error('尚未配置 Xiaoman Delivery Engine 服务地址或 API Key')
+    }
+    const detail = await this.service.get(input.actor, input.artifactId)
+    const mappedFileId =
+      typeof detail.artifact.metadata['deliveryFileId'] === 'string'
+        ? detail.artifact.metadata['deliveryFileId']
+        : null
+
+    if (!mappedFileId) {
+      const published = await this.publishToDeliveryEngine({
+        actor: input.actor,
+        artifactId: input.artifactId,
+        shareTtlSeconds: input.ttlSeconds,
+        maxDownloads: input.maxDownloads,
+      })
+      return {
+        deliveryFileId: published.deliveryFileId,
+        shareId: published.shareId,
+        sharePageUrl: published.sharePageUrl,
+        directDownloadUrl: published.directDownloadUrl,
+        expiresAt: published.shareExpiresAt,
+        maxDownloads: published.maxDownloads,
+      }
+    }
+
+    const share = await this.deliveryClient.regenerateShareLink({
+      ownerId: detail.artifact.userId,
+      deliveryFileId: mappedFileId,
+      ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
+      ...(input.maxDownloads !== undefined ? { maxDownloads: input.maxDownloads } : {}),
+      ...(input.revokeExisting !== undefined ? { revokeExisting: input.revokeExisting } : {}),
+    })
+
+    await this.saveRemoteMapping(detail.artifact, mappedFileId, share.shareId)
+    return {
+      deliveryFileId: mappedFileId,
+      shareId: share.shareId,
+      sharePageUrl: share.sharePageUrl,
+      directDownloadUrl: share.directDownloadUrl,
+      expiresAt: share.expiresAt,
+      maxDownloads: share.maxDownloads,
+    }
+  }
+
+  /**
+   * 撤销文件的分享下载链接（支持按 token、shareId 或直接撤销关联文件最新分享）。
+   */
+  async revokeDownloadLink(input: {
+    actor: ArtifactActor
+    artifactId?: string
+    token?: string
+    shareId?: string
+    reason?: string
+  }): Promise<DeliveryRemoteShareInfo> {
+    if (!this.deliveryClient) {
+      throw new Error('尚未配置 Xiaoman Delivery Engine 服务地址或 API Key')
+    }
+    if (input.token) {
+      return this.deliveryClient.revokeShareByToken({
+        ownerId: input.actor.userId,
+        token: input.token,
+        ...(input.reason ? { reason: input.reason } : {}),
+      })
+    }
+    let targetShareId = input.shareId
+    let ownerId = input.actor.userId
+    if (!targetShareId && input.artifactId) {
+      const detail = await this.service.get(input.actor, input.artifactId)
+      ownerId = detail.artifact.userId
+      targetShareId =
+        typeof detail.artifact.metadata['lastDeliveryShareId'] === 'string'
+          ? detail.artifact.metadata['lastDeliveryShareId']
+          : undefined
+    }
+    if (!targetShareId) {
+      throw new Error('未找到可撤销的分享记录，请提供 token、shareId 或已交付的 artifactId')
+    }
+    return this.deliveryClient.revokeShareById({
+      ownerId,
+      shareId: targetShareId,
+      ...(input.reason ? { reason: input.reason } : {}),
+    })
+  }
+
+  /**
+   * 查询文件在独立 Delivery Engine 中的状态、剩余有效期与分享审计统计。
+   */
+  async queryDeliveryStatus(input: {
+    actor: ArtifactActor
+    artifactId: string
+  }): Promise<DeliveryFileStatusDetail> {
+    if (!this.deliveryClient) {
+      throw new Error('尚未配置 Xiaoman Delivery Engine 服务地址或 API Key')
+    }
+    const detail = await this.service.get(input.actor, input.artifactId)
+    const mappedFileId =
+      typeof detail.artifact.metadata['deliveryFileId'] === 'string'
+        ? detail.artifact.metadata['deliveryFileId']
+        : null
+    if (!mappedFileId) {
+      throw new Error('该文件尚未同步登记至 Delivery Engine')
+    }
+    return this.deliveryClient.getFileStatus({
+      ownerId: detail.artifact.userId,
+      deliveryFileId: mappedFileId,
+    })
+  }
+
+  private async deliverViaLinkInternal(params: {
+    actor: ArtifactActor
+    artifact: ArtifactRecord
+    version: number
+    bytes: Uint8Array
+    deliveryKey: string
+    runId: string
+    startedAt: number
+    caption?: string
+    sendText: ArtifactTextSender
+  }): Promise<ArtifactDeliveryOutcome> {
+    try {
+      const verRecord = await this.service.metadataStore.getVersion(
+        params.artifact.id,
+        params.version,
+      )
+      const sha256 = verRecord?.checksum ?? params.artifact.checksum
+      const sourceChannel =
+        params.actor.scene === 'group'
+          ? 'qq_group'
+          : params.actor.scene === 'c2c'
+            ? 'qq_c2c'
+            : 'api'
+
+      const receipt = await this.deliveryClient!.ingestAndCreateShare({
+        ownerId: params.actor.userId,
+        filename: params.artifact.filename,
+        format: params.artifact.format,
+        mimeType: params.artifact.mimeType,
+        bytes: params.bytes,
+        sha256,
+        conversationId: params.actor.conversationId,
+        taskId: params.runId,
+        sourceChannel,
+      })
+
+      await this.saveRemoteMapping(params.artifact, receipt.deliveryFileId, receipt.shareId)
+
+      const cardText = formatQQDeliveryLinkCard(receipt, params.caption)
+      const sent = await withDeliveryTimeout(params.sendText(cardText), this.timeoutMs)
+      const durationMs = Date.now() - params.startedAt
+
+      if (!sent) {
+        const errorMessage = 'QQ 消息通道发送下载链接入口失败'
+        await this.recordDelivery({
+          deliveryKey: params.deliveryKey,
+          artifactId: params.artifact.id,
+          version: params.version,
+          actor: params.actor,
+          runId: params.runId,
+          status: 'failed',
+          fileSize: params.bytes.byteLength,
+          durationMs,
+          errorMessage,
+        })
+        return {
+          ok: false,
+          artifact: params.artifact,
+          version: params.version,
+          fileSize: params.bytes.byteLength,
+          durationMs,
+          deliveryShare: receipt,
+          errorCode: 'upload_failed',
+          errorMessage,
+        }
+      }
+
+      await this.recordDelivery({
+        deliveryKey: params.deliveryKey,
+        artifactId: params.artifact.id,
+        version: params.version,
+        actor: params.actor,
+        runId: params.runId,
+        status: 'delivered',
+        fileSize: params.bytes.byteLength,
+        durationMs,
+      })
+
+      return {
+        ok: true,
+        artifact: params.artifact,
+        version: params.version,
+        fileSize: params.bytes.byteLength,
+        durationMs,
+        deliveryShare: receipt,
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const timedOut = /timeout|abort|超时/i.test(msg)
+      const durationMs = Date.now() - params.startedAt
+      await this.recordDelivery({
+        deliveryKey: params.deliveryKey,
+        artifactId: params.artifact.id,
+        version: params.version,
+        actor: params.actor,
+        runId: params.runId,
+        status: 'failed',
+        fileSize: params.bytes.byteLength,
+        durationMs,
+        errorMessage: msg,
+      })
+      return {
+        ok: false,
+        artifact: params.artifact,
+        version: params.version,
+        fileSize: params.bytes.byteLength,
+        durationMs,
+        errorCode: timedOut ? 'upload_timeout' : 'upload_failed',
+        errorMessage: msg,
+      }
+    }
+  }
+
+  private async saveRemoteMapping(
+    artifact: ArtifactRecord,
+    deliveryFileId: string,
+    shareId: string,
+  ): Promise<void> {
+    await this.service.metadataStore
+      .updateArtifact(artifact.id, {
+        metadata: {
+          ...artifact.metadata,
+          deliveryFileId,
+          lastDeliveryShareId: shareId,
+        },
+        updatedAt: Date.now(),
+      })
+      .catch(() => undefined)
   }
 
   private async recordDelivery(input: {
@@ -327,7 +699,7 @@ async function withDeliveryTimeout<T>(promise: Promise<T>, timeoutMs: number): P
       promise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error(`QQ 文件上传超时（>${timeoutMs}ms）`)),
+          () => reject(new Error(`QQ 文件交付超时（>${timeoutMs}ms）`)),
           timeoutMs,
         )
       }),

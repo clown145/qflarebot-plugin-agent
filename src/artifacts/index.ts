@@ -9,7 +9,18 @@ import {
   type ArtifactDeliveryOptions,
   type ArtifactDeliveryOutcome,
   type ArtifactMediaSender,
+  type ArtifactTextSender,
 } from './delivery.js'
+import {
+  XiaomanDeliveryClient,
+  formatQQDeliveryLinkCard,
+  type DeliveredShareReceipt,
+  type DeliveryFileStatusDetail,
+  type DeliveryMode,
+  type DeliveryRemoteFileInfo,
+  type DeliveryRemoteShareInfo,
+  type XiaomanDeliveryClientConfig,
+} from './delivery-client.js'
 import {
   ArtifactMetadataStore,
   ArtifactNotFoundError,
@@ -67,6 +78,7 @@ export {
   PdfProvider,
   PptxProvider,
   TEMP_ARTIFACT_RETENTION_MS,
+  XiaomanDeliveryClient,
   XlsxProvider,
   applyArtifactMigrations,
   buildArtifactR2Key,
@@ -74,6 +86,7 @@ export {
   buildTempR2Key,
   createArtifactTools,
   createDefaultArtifactRegistry,
+  formatQQDeliveryLinkCard,
   inspectOoxmlEntriesSecurity,
   inspectUploadedFileSecurity,
   mimeTypeForFormat,
@@ -86,12 +99,19 @@ export type {
   ArtifactDeliveryOptions,
   ArtifactDeliveryOutcome,
   ArtifactMediaSender,
+  ArtifactTextSender,
   ArtifactPreviewConfig,
   ArtifactServiceOptions,
   ArtifactValidatorLike,
   ArtifactValidatorOptions,
   CreateArtifactToolsOptions,
+  DeliveredShareReceipt,
+  DeliveryFileStatusDetail,
+  DeliveryMode,
+  DeliveryRemoteFileInfo,
+  DeliveryRemoteShareInfo,
   ManagedArtifactOutcome,
+  XiaomanDeliveryClientConfig,
 }
 
 export interface CreateArtifactEngineInput {
@@ -104,6 +124,8 @@ export interface CreateArtifactEngineInput {
   enableRenderVerification?: boolean
   maxRepairAttempts?: number
   deliveryRetryDelayMs?: number
+  deliveryClient?: XiaomanDeliveryClient
+  deliveryMode?: DeliveryMode
 }
 
 export interface ArtifactEngineBundle {
@@ -171,6 +193,8 @@ export function createArtifactEngine(input: CreateArtifactEngineInput): Artifact
     ...(input.deliveryRetryDelayMs !== undefined
       ? { retryDelayMs: input.deliveryRetryDelayMs }
       : {}),
+    ...(input.deliveryClient ? { deliveryClient: input.deliveryClient } : {}),
+    ...(input.deliveryMode ? { deliveryMode: input.deliveryMode } : {}),
   })
 
   return {
