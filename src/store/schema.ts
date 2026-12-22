@@ -115,6 +115,39 @@ export const SCHEMA_STATEMENTS = [
      updated_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
 
+  // 小满 Skills Engine V1.0：扩展元数据与权限审计表（与 {skills} 主键对齐，保持旧表零破坏兼容）
+  `CREATE TABLE IF NOT EXISTS {skill_meta} (
+     id TEXT PRIMARY KEY,
+     logical_path TEXT NOT NULL DEFAULT '',
+     category TEXT NOT NULL DEFAULT 'general',
+     scenarios_json TEXT NOT NULL DEFAULT '[]',
+     triggers_json TEXT NOT NULL DEFAULT '[]',
+     formats_json TEXT NOT NULL DEFAULT '[]',
+     permissions_json TEXT NOT NULL DEFAULT '["read"]',
+     tags_json TEXT NOT NULL DEFAULT '[]',
+     source_kind TEXT NOT NULL DEFAULT 'custom',
+     source_uri TEXT,
+     license TEXT,
+     version TEXT NOT NULL DEFAULT '1.0.0',
+     author TEXT,
+     enabled INTEGER NOT NULL DEFAULT 1,
+     audit_status TEXT NOT NULL DEFAULT 'approved',
+     audit_notes TEXT,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+
+  // 小满 Skills Engine V1.0：第三层按需加载资源表（references/ · scripts/ · assets/ · templates/）
+  `CREATE TABLE IF NOT EXISTS {skill_resources} (
+     skill_id TEXT NOT NULL,
+     path TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     mime_type TEXT NOT NULL DEFAULT 'text/markdown',
+     content TEXT NOT NULL,
+     byte_size INTEGER NOT NULL DEFAULT 0,
+     updated_at INTEGER NOT NULL,
+     PRIMARY KEY (skill_id, path)
+   ) WITHOUT ROWID`,
+
   // 其他插件注册的提示词片段
   `CREATE TABLE IF NOT EXISTS {prompt_fragments} (
      plugin TEXT NOT NULL,

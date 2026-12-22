@@ -6,11 +6,12 @@
  */
 import type { Route } from '@qqbot/sdk'
 import type { AgentConfig } from '../config/index.js'
+import { serializeAgentSkillMarkdown } from '../skills/parser.js'
+import { SkillRegistry } from '../skills/registry.js'
 import {
   deleteSkill,
   getSkill,
   getSkillMarkdown,
-  listSkills,
   upsertSkill,
 } from '../skills/store.js'
 
@@ -21,7 +22,17 @@ export function createSkillsRoutes(): Route<AgentConfig>[] {
       path: '/api/skills',
       auth: 'admin',
       handler: async ({ ctx }) => {
-        const skills = await listSkills(ctx.db).catch(() => [])
+        const registry = new SkillRegistry({ db: ctx.db })
+        const all = await registry.listMetadata({ includeDisabled: true }).catch(() => [])
+        const skills = all.map((s) => ({
+          id: s.id,
+          name: s.name,
+          description: s.description,
+          category: s.category,
+          sourceKind: s.sourceKind,
+          permissions: s.permissions,
+          enabled: s.enabled,
+        }))
         return Response.json({ ok: true, skills })
       },
     },
@@ -35,16 +46,50 @@ export function createSkillsRoutes(): Route<AgentConfig>[] {
         // 一个乱填的 URL 不该打出 500
         try {
           const id = params['id'] ?? ''
-          const [skill, content] = await Promise.all([
+          const [customSkill, customContent] = await Promise.all([
             getSkill(ctx.db, id),
             getSkillMarkdown(ctx.db, id),
           ])
-          // content 是**原始 SKILL.md**（含 frontmatter），给编辑框用；
-          // skill 是解析后的字段，给「只读展示」用。两者都返回，
-          // 页面就不必再猜要不要自己拼 frontmatter。
-          return skill
-            ? Response.json({ ok: true, skill, content })
-            : Response.json({ ok: false, error: '技能不存在' }, { status: 404 })
+          if (customSkill) {
+            return Response.json({ ok: true, skill: customSkill, content: customContent })
+          }
+          const registry = new SkillRegistry({ db: ctx.db })
+          const doc = await registry.readSkillDocument(id)
+          if (!doc) {
+            return Response.json({ ok: false, error: '技能不存在' }, { status: 404 })
+          }
+          const content = serializeAgentSkillMarkdown({
+            frontmatter: {
+              name: doc.metadata.name,
+              description: doc.metadata.description,
+              version: doc.metadata.version,
+              ...(doc.metadata.license ? { license: doc.metadata.license } : {}),
+              ...(doc.metadata.author ? { author: doc.metadata.author } : {}),
+              category: doc.metadata.category,
+              logicalPath: doc.metadata.logicalPath,
+              formats: doc.metadata.formats,
+              permissions: doc.metadata.permissions,
+              scenarios: doc.metadata.scenarios,
+              triggers: doc.metadata.triggers,
+              tags: doc.metadata.tags,
+            },
+            instructions: doc.instructions,
+          })
+          return Response.json({
+            ok: true,
+            skill: {
+              id: doc.id,
+              metadata: {
+                id: doc.id,
+                name: doc.metadata.name,
+                description: doc.metadata.description,
+              },
+              instructions: doc.instructions,
+              resources: doc.resources,
+              updatedAt: doc.metadata.updatedAt,
+            },
+            content,
+          })
         } catch (error) {
           return Response.json(
             { ok: false, error: error instanceof Error ? error.message : String(error) },
