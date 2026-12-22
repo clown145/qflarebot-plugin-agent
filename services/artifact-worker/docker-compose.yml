@@ -1,0 +1,33 @@
+services:
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    container_name: xiaoman-gotenberg
+    restart: unless-stopped
+    command:
+      - "gotenberg"
+      - "--api-timeout=60s"
+      - "--libreoffice-auto-start=true"
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  artifact-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: xiaoman-artifact-worker
+    restart: unless-stopped
+    ports:
+      - "8790:8790"
+    environment:
+      PORT: "8790"
+      GOTENBERG_URL: "http://gotenberg:3000"
+      ARTIFACT_WORKER_API_KEY: "${ARTIFACT_WORKER_API_KEY:-}"
+      TEMP_RETENTION_HOURS: "24"
+    depends_on:
+      gotenberg:
+        condition: service_healthy

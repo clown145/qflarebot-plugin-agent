@@ -162,6 +162,66 @@
       "method": "DELETE",
       "path": "/api/skills/:id",
       "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/api/memories",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/memories",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/memories/settings",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/memories/reindex",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/memories/:id/status",
+      "auth": "admin"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/memories/:id",
+      "auth": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/api/mcp",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/mcp/servers",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/mcp/servers/:id/toggle",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/mcp/servers/:id/test",
+      "auth": "admin"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/mcp/servers/:id",
+      "auth": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/api/mcp/tools/:id",
+      "auth": "admin"
     }
   ],
   "hasMiddleware": false,
@@ -242,6 +302,24 @@
         "title": "启用技能",
         "description": "模型可以在对话里用 `/skill <id> <任务>` 激活技能。目录每轮只占几行，技能正文只在激活时载入",
         "default": false
+      },
+      "enable_memory": {
+        "type": "boolean",
+        "title": "启用长期记忆",
+        "description": "基于 D1 + 向量索引记住跨会话的用户喜好、事实、事件与人物关系，并严格隔离私聊与群聊隐私作用域",
+        "default": true
+      },
+      "enable_mcp": {
+        "type": "boolean",
+        "title": "启用 MCP 服务网关",
+        "description": "允许连接管理员配置的远程 Streamable HTTP MCP 服务，自动发现工具并交给模型自主调用",
+        "default": true
+      },
+      "enable_artifacts": {
+        "type": "boolean",
+        "title": "启用专业文件生成与交付",
+        "description": "允许小满自动匹配专业技能并生成、读取、编辑、转换、质检与通过 QQ 发送 Word(DOCX)、PDF、PPT(PPTX)、Excel(XLSX) 文件（正式文件保留 7 天，临时文件保留 24 小时）",
+        "default": true
       },
       "enable_audit": {
         "type": "boolean",
@@ -416,6 +494,9 @@
     "enable_vfs": true,
     "enable_schedule": false,
     "enable_skills": false,
+    "enable_memory": true,
+    "enable_mcp": true,
+    "enable_artifacts": true,
     "enable_audit": false,
     "show_typing": true,
     "isolate_sessions": false,

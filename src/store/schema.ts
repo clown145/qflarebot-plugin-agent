@@ -1,18 +1,13 @@
 /**
  * D1 表结构。
  *
- * **为什么只有这三张表**：serverless-agent 每跑一次 run 要往 D1 写 ~20 行
- * （run_steps 逐步记录 + tool_calls + audit_logs），按免费版 10 万行/日算只够
- * 5,000 次对话，而且这还是全机器人所有插件共享的池子。所以这里做了三处减法：
- *
- * 1. **对话历史与 run 状态放 Durable Object 的 SQLite storage**，不占 D1。
- *    DO storage 按 GB-月计费，一次对话的历史远小于 1 GB。
- * 2. **不做 run_steps 逐步记录**。排障走 ctx.logger → Workers Logs。
- * 3. **工具调用审计做成开关**（enable_audit，默认关）。
- *
- * 于是 D1 只在「需要跨会话全局查询」时才用：定时任务、统计、可选的审计。
- *
- * 表名用 `{表名}` 占位，框架展开成 `p_agent_<表名>`（见 QFlareBot 插件指南第 6 节）。
+ * **为什么严格控制表索引与 `WITHOUT ROWID`**：
+ * 按免费版 10 万行写/日算，这是全机器人所有插件共享的池子。
+ * 1. **短期对话历史与 run 状态继续放 Durable Object 的 SQLite storage**，每条聊天消息零 D1 写。
+ * 2. **长期记忆（Memory Engine）、MCP Gateway 配置与幂等账本、以及预留的 RAG 知识库表放 D1**：
+ *    需要跨会话全局查询、跨重启永久留存，且长期记忆写入经信号门控/低频异步合并。
+ * 3. 全部采用 `WITHOUT ROWID` + 显式主键，表名与索引名一律用 `{名称}` 占位，
+ *    由框架展开成 `p_agent_<名称>`，确保插件隔离与卸载清理完整。
  */
 
 export const SCHEMA_STATEMENTS = [
@@ -29,6 +24,7 @@ export const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS {migrations} (
      id TEXT PRIMARY KEY
    ) WITHOUT ROWID`,
+
   // 动态定时任务：模型通过 schedule.create 工具建的提醒
   `CREATE TABLE IF NOT EXISTS {schedules} (
      id TEXT PRIMARY KEY,
@@ -43,8 +39,6 @@ export const SCHEMA_STATEMENTS = [
      created_at INTEGER NOT NULL,
      last_run_at INTEGER
    ) WITHOUT ROWID`,
-
-  // 到期扫描走这个索引；status 放在前面是因为绝大多数行都是 active
   `CREATE INDEX IF NOT EXISTS {schedules_due} ON {schedules}(status, due_at)`,
 
   // 工具调用审计（可选，enable_audit 打开才写）
@@ -59,11 +53,9 @@ export const SCHEMA_STATEMENTS = [
      duration_ms INTEGER,
      created_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
-
   `CREATE INDEX IF NOT EXISTS {tool_audit_time} ON {tool_audit}(created_at)`,
 
   // 虚拟工作区：元数据在 D1，内容小的也在 D1、大的走 R2
-  // 照搬 serverless-agent 的 vfs_entries，但砍掉 revisions（每个版本都是额外写入）
   `CREATE TABLE IF NOT EXISTS {vfs_entries} (
      path TEXT PRIMARY KEY,
      name TEXT NOT NULL,
@@ -74,11 +66,9 @@ export const SCHEMA_STATEMENTS = [
      content TEXT,
      updated_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
-
   `CREATE INDEX IF NOT EXISTS {vfs_parent} ON {vfs_entries}(parent)`,
 
-  // 权限策略表。照搬 serverless-agent 的 permission_policies：
-  // 按 subject 叠加，只能放宽不能收紧（见 permissions/policy-resolver.ts）
+  // 权限策略表
   `CREATE TABLE IF NOT EXISTS {policies} (
      id TEXT PRIMARY KEY,
      subject_type TEXT NOT NULL,
@@ -87,10 +77,9 @@ export const SCHEMA_STATEMENTS = [
      scopes_json TEXT NOT NULL,
      created_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
-
   `CREATE INDEX IF NOT EXISTS {policies_subject} ON {policies}(subject_type, subject_id)`,
 
-  // 轻量统计，用于管理页展示「今天跑了多少次」。一天一行，写入量与消息数脱钩
+  // 轻量统计，一天一行
   `CREATE TABLE IF NOT EXISTS {daily_stats} (
      day TEXT PRIMARY KEY,
      runs INTEGER NOT NULL DEFAULT 0,
@@ -101,27 +90,14 @@ export const SCHEMA_STATEMENTS = [
      output_tokens INTEGER NOT NULL DEFAULT 0
    ) WITHOUT ROWID`,
 
-  // 会话级设置：目前只有「绑定了哪套人格」。
-  // 放 D1 而不是 DO：管理页要跨会话列出「哪些会话绑了哪套人格」，
-  // 而 DO 里的历史只有该会话自己能读。写入量极小（只在切换人格时写一行）。
+  // 会话级设置（绑定人格）
   `CREATE TABLE IF NOT EXISTS {conversations} (
      conversation TEXT PRIMARY KEY,
      persona TEXT NOT NULL,
      updated_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
 
-  // 工具开关：内置工具禁用名单 + 插件工具明确开启名单。**整张表永远只有一行**（id 恒为 'default'），
-  // 因为开关是机器人全局的，不分会话。
-  //
-  // 按 QFlareBot 文档「D1 写入怎么算」，`WITHOUT ROWID` + 非整数主键的表插入/更新
-  // 一行只算 1 行写入，这里再省掉所有二级索引（这张表没有任何查询条件，只按主键读写）。
-  // 于是「点一下开关」的代价是 1 行，而点开关这件事一天可能都发生不了一次，
-  // 与消息数完全脱钩——真正的设计约束是别在每条消息的路径上读写它：
-  // 运行时每次 run 读一次（读 50 万行/天才等价于写的额度），写只发生在管理页。
-  // `enabled_json` 默认 '[]'，新工具和老库迁移都不自动开启插件能力。
-  // `config_json` 存每个工具自己的配置（如 `{"search.web":{"apiKey":"…"}}`）。
-  // 加列而不是另起一张表：settings 永远只有一行，多一张表就多一次查询/写入。
-  // 用 `DEFAULT '{}'` 让老库升级时不必回填——SQLite 的 ADD COLUMN 带默认值是 O(1)。
+  // 工具开关（单行 id='default'）
   `CREATE TABLE IF NOT EXISTS {tool_settings} (
      id TEXT PRIMARY KEY,
      disabled_json TEXT NOT NULL,
@@ -130,11 +106,7 @@ export const SCHEMA_STATEMENTS = [
      updated_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
 
-  // 技能：一张表，id → 一份 SKILL.md。**独立表而不是复用 vfs**：
-  // 目录每轮都要读（vfs 读一次至少 2 个往返），vfs 又是模型可写的（模型不该能改
-  // 自己的技能），而技能没有路径/版本的概念，用文件系统表达它只会把路径解析与
-  // R2 清理一起拖进来。写入量只跟「运维改技能」的次数有关，与消息数完全脱钩。
-  // 不建二级索引：唯一的高频查询是全表扫描的小表，ORDER BY id 正好走主键顺序。
+  // 技能表
   `CREATE TABLE IF NOT EXISTS {skills} (
      id TEXT PRIMARY KEY,
      name TEXT NOT NULL,
@@ -143,14 +115,40 @@ export const SCHEMA_STATEMENTS = [
      updated_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
 
-  // 其他插件注册的提示词片段（`ctx.service('agent')` 的 registerPrompt）。
-  //
-  // 为什么必须落库：宿主的 `services` 工厂**每个请求调用一次**，
-  // 「别的插件来登记」这种内存态活不过本次请求（SDK 明确写了这条限制）。
-  // 所以注册动作写进 D1，注入时读出来。
-  //
-  // `plugin` 作为主键的一部分：一个插件只能有一份片段（重复注册等于覆盖），
-  // 也能借它做「卸载后清理」（按插件名删）。
+  // 小满 Skills Engine V1.0：扩展元数据与权限审计表（与 {skills} 主键对齐，保持旧表零破坏兼容）
+  `CREATE TABLE IF NOT EXISTS {skill_meta} (
+     id TEXT PRIMARY KEY,
+     logical_path TEXT NOT NULL DEFAULT '',
+     category TEXT NOT NULL DEFAULT 'general',
+     scenarios_json TEXT NOT NULL DEFAULT '[]',
+     triggers_json TEXT NOT NULL DEFAULT '[]',
+     formats_json TEXT NOT NULL DEFAULT '[]',
+     permissions_json TEXT NOT NULL DEFAULT '["read"]',
+     tags_json TEXT NOT NULL DEFAULT '[]',
+     source_kind TEXT NOT NULL DEFAULT 'custom',
+     source_uri TEXT,
+     license TEXT,
+     version TEXT NOT NULL DEFAULT '1.0.0',
+     author TEXT,
+     enabled INTEGER NOT NULL DEFAULT 1,
+     audit_status TEXT NOT NULL DEFAULT 'approved',
+     audit_notes TEXT,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+
+  // 小满 Skills Engine V1.0：第三层按需加载资源表（references/ · scripts/ · assets/ · templates/）
+  `CREATE TABLE IF NOT EXISTS {skill_resources} (
+     skill_id TEXT NOT NULL,
+     path TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     mime_type TEXT NOT NULL DEFAULT 'text/markdown',
+     content TEXT NOT NULL,
+     byte_size INTEGER NOT NULL DEFAULT 0,
+     updated_at INTEGER NOT NULL,
+     PRIMARY KEY (skill_id, path)
+   ) WITHOUT ROWID`,
+
+  // 其他插件注册的提示词片段
   `CREATE TABLE IF NOT EXISTS {prompt_fragments} (
      plugin TEXT NOT NULL,
      fragment TEXT NOT NULL,
@@ -160,13 +158,7 @@ export const SCHEMA_STATEMENTS = [
      PRIMARY KEY (plugin)
    ) WITHOUT ROWID`,
 
-  // 其他插件提供的**工具元数据**（执行函数不在这里，见 plugin-tools.ts 的说明）。
-  //
-  // `full_name` 是暴露给模型的名字 `plugin.<owner>.<name>`，同时作主键：
-  // - 强制带前缀，防止插件注册一个叫 `http.request` 的工具冒充内置工具
-  // - 两个插件撞名时自然被区分开
-  //
-  // `owner` 建索引：管理页要按提供者分组，卸载清理也按它删。
+  // 旧版插件工具元数据表
   `CREATE TABLE IF NOT EXISTS {plugin_tools} (
      full_name TEXT PRIMARY KEY,
      owner TEXT NOT NULL,
@@ -178,5 +170,405 @@ export const SCHEMA_STATEMENTS = [
      timeout_ms INTEGER NOT NULL DEFAULT 10000,
      enabled INTEGER NOT NULL DEFAULT 1,
      updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+
+  // ================================================================
+  // 小满 Harness V1.0：长期记忆数据库（Memory Engine）
+  // ================================================================
+
+  // 1. 可信 QQ 用户主表（openid 按机器人隔离）
+  `CREATE TABLE IF NOT EXISTS {users} (
+     user_id TEXT PRIMARY KEY,
+     display_name TEXT NOT NULL DEFAULT '',
+     last_scene TEXT NOT NULL DEFAULT 'unknown',
+     first_seen_at INTEGER NOT NULL,
+     last_seen_at INTEGER NOT NULL,
+     interaction_count INTEGER NOT NULL DEFAULT 1,
+     metadata_json TEXT NOT NULL DEFAULT '{}'
+   ) WITHOUT ROWID`,
+
+  // 2. 用户画像表（聚合摘要、特征标签、沟通偏好）
+  `CREATE TABLE IF NOT EXISTS {user_profiles} (
+     user_id TEXT PRIMARY KEY,
+     nickname TEXT NOT NULL DEFAULT '',
+     summary TEXT NOT NULL DEFAULT '',
+     traits_json TEXT NOT NULL DEFAULT '[]',
+     interests_json TEXT NOT NULL DEFAULT '[]',
+     communication_style TEXT NOT NULL DEFAULT '',
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+
+  // 3. 长期记忆权威主表
+  // memory_type: core | semantic | episodic | preference | relationship | procedural
+  // scope_type:  user | group | global
+  // privacy_level: private | user_scoped | group_shared | global
+  // status: active | superseded | disabled | deleted
+  `CREATE TABLE IF NOT EXISTS {memories} (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     memory_type TEXT NOT NULL,
+     content TEXT NOT NULL,
+     normalized_hash TEXT NOT NULL,
+     subject_key TEXT,
+     source_type TEXT NOT NULL DEFAULT 'extracted',
+     origin_scene TEXT NOT NULL DEFAULT 'unknown',
+     origin_target_id TEXT NOT NULL DEFAULT '',
+     privacy_level TEXT NOT NULL DEFAULT 'private',
+     importance REAL NOT NULL DEFAULT 0.5,
+     confidence REAL NOT NULL DEFAULT 0.8,
+     access_count INTEGER NOT NULL DEFAULT 0,
+     last_accessed_at INTEGER,
+     superseded_by TEXT,
+     status TEXT NOT NULL DEFAULT 'active',
+     embedding_model TEXT,
+     vector_synced INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {memories_scope_idx} ON {memories}(scope_type, scope_id, status, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS {memories_user_idx} ON {memories}(user_id, status, updated_at)`,
+
+  // 4. 记忆溯源表（记录该条记忆来自哪段会话与原文摘录）
+  `CREATE TABLE IF NOT EXISTS {memory_sources} (
+     id TEXT PRIMARY KEY,
+     memory_id TEXT NOT NULL,
+     conversation TEXT NOT NULL,
+     scene TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     user_id TEXT NOT NULL,
+     message_id TEXT,
+     excerpt TEXT NOT NULL,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {memory_sources_mem_idx} ON {memory_sources}(memory_id)`,
+
+  // 5. 记忆演化事件审计表（对标 Mem0 history：记录 ADD / UPDATE / SUPERSEDE / DELETE / DISABLE）
+  `CREATE TABLE IF NOT EXISTS {memory_events} (
+     id TEXT PRIMARY KEY,
+     memory_id TEXT NOT NULL,
+     event_type TEXT NOT NULL,
+     actor_id TEXT NOT NULL,
+     old_content TEXT,
+     new_content TEXT,
+     reason TEXT,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {memory_events_mem_idx} ON {memory_events}(memory_id, created_at)`,
+
+  // 6. 人物与小满关系记忆表（如「小满 ↔ 浩然酒中仙：师兄妹 / 同门六侠」）
+  `CREATE TABLE IF NOT EXISTS {relationships} (
+     id TEXT PRIMARY KEY,
+     source_entity TEXT NOT NULL,
+     target_entity TEXT NOT NULL,
+     relation_type TEXT NOT NULL,
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     privacy_level TEXT NOT NULL DEFAULT 'private',
+     description TEXT NOT NULL DEFAULT '',
+     affinity REAL NOT NULL DEFAULT 0.5,
+     trust REAL NOT NULL DEFAULT 0.5,
+     status TEXT NOT NULL DEFAULT 'active',
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {relationships_scope_idx} ON {relationships}(scope_type, scope_id, status)`,
+
+  // 7. 结构化偏好表（支撑偏好更新后精准淘汰旧记忆，如 drink -> 桂花酿 改为 龙井茶）
+  `CREATE TABLE IF NOT EXISTS {memory_preferences} (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     privacy_level TEXT NOT NULL DEFAULT 'private',
+     category TEXT NOT NULL DEFAULT 'general',
+     pref_key TEXT NOT NULL,
+     pref_value TEXT NOT NULL,
+     polarity TEXT NOT NULL DEFAULT 'like',
+     memory_id TEXT NOT NULL,
+     confidence REAL NOT NULL DEFAULT 0.85,
+     status TEXT NOT NULL DEFAULT 'active',
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {memory_prefs_user_idx} ON {memory_preferences}(user_id, pref_key, status)`,
+
+  // 8. 记忆引擎全局策略与向量检索配置表（单行 id='default'）
+  `CREATE TABLE IF NOT EXISTS {memory_settings} (
+     id TEXT PRIMARY KEY,
+     enabled INTEGER NOT NULL DEFAULT 1,
+     auto_extract INTEGER NOT NULL DEFAULT 1,
+     extract_in_group INTEGER NOT NULL DEFAULT 1,
+     extract_interval_turns INTEGER NOT NULL DEFAULT 3,
+     min_importance REAL NOT NULL DEFAULT 0.45,
+     max_injected_memories INTEGER NOT NULL DEFAULT 8,
+     token_budget INTEGER NOT NULL DEFAULT 1200,
+     embedding_provider TEXT NOT NULL DEFAULT 'auto',
+     embedding_model TEXT NOT NULL DEFAULT '@cf/baai/bge-m3',
+     embedding_config_json TEXT NOT NULL DEFAULT '{}',
+     vector_provider TEXT NOT NULL DEFAULT 'd1',
+     vector_config_json TEXT NOT NULL DEFAULT '{}',
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+
+  // 9. D1 记忆向量索引表（与 {memories} 强一致同步清理）
+  `CREATE TABLE IF NOT EXISTS {memory_vectors} (
+     memory_id TEXT PRIMARY KEY,
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     privacy_level TEXT NOT NULL,
+     dimensions INTEGER NOT NULL,
+     model TEXT NOT NULL,
+     vector_json TEXT NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {memory_vectors_scope_idx} ON {memory_vectors}(scope_type, scope_id)`,
+
+  // 10. 低频异步记忆提取缓冲队列（避免每条普通群消息都调用 LLM）
+  `CREATE TABLE IF NOT EXISTS {memory_queue} (
+     conversation TEXT PRIMARY KEY,
+     scene TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     turns_json TEXT NOT NULL,
+     turn_count INTEGER NOT NULL DEFAULT 0,
+     queued_at INTEGER NOT NULL,
+     due_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {memory_queue_due_idx} ON {memory_queue}(due_at)`,
+
+  // ================================================================
+  // 小满 Harness V1.1：远程 MCP Gateway
+  // ================================================================
+
+  // 1. MCP Server 配置与鉴权表（auth_json 仅服务端保存，绝不进入模型上下文或明文回显）
+  `CREATE TABLE IF NOT EXISTS {mcp_servers} (
+     id TEXT PRIMARY KEY,
+     name TEXT NOT NULL,
+     endpoint TEXT NOT NULL,
+     transport TEXT NOT NULL DEFAULT 'streamable-http',
+     auth_json TEXT NOT NULL DEFAULT '{}',
+     enabled INTEGER NOT NULL DEFAULT 1,
+     timeout_ms INTEGER NOT NULL DEFAULT 12000,
+     max_calls_per_run INTEGER NOT NULL DEFAULT 6,
+     max_result_bytes INTEGER NOT NULL DEFAULT 262144,
+     tool_whitelist_json TEXT NOT NULL DEFAULT '[]',
+     require_confirmation INTEGER NOT NULL DEFAULT 0,
+     protocol_version TEXT,
+     server_info_json TEXT,
+     last_status TEXT NOT NULL DEFAULT 'untested',
+     last_error TEXT,
+     last_connected_at INTEGER,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+
+  // 2. 动态发现的 MCP 工具缓存与单工具权限控制表
+  `CREATE TABLE IF NOT EXISTS {mcp_tools} (
+     id TEXT PRIMARY KEY,
+     server_id TEXT NOT NULL,
+     tool_name TEXT NOT NULL,
+     model_tool_name TEXT NOT NULL,
+     title TEXT NOT NULL DEFAULT '',
+     description TEXT NOT NULL DEFAULT '',
+     input_schema_json TEXT NOT NULL DEFAULT '{"type":"object"}',
+     output_schema_json TEXT,
+     annotations_json TEXT NOT NULL DEFAULT '{}',
+     enabled INTEGER NOT NULL DEFAULT 1,
+     permission_level INTEGER NOT NULL DEFAULT 2,
+     side_effect TEXT NOT NULL DEFAULT 'external_write',
+     require_confirmation INTEGER NOT NULL DEFAULT 0,
+     revision TEXT NOT NULL,
+     discovered_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {mcp_tools_server_idx} ON {mcp_tools}(server_id, enabled)`,
+
+  // 3. MCP 工具调用记录与错误诊断表
+  `CREATE TABLE IF NOT EXISTS {mcp_call_logs} (
+     id TEXT PRIMARY KEY,
+     server_id TEXT NOT NULL,
+     tool_name TEXT NOT NULL,
+     conversation TEXT NOT NULL,
+     run_id TEXT NOT NULL,
+     actor_id TEXT NOT NULL,
+     args_summary TEXT NOT NULL DEFAULT '{}',
+     status TEXT NOT NULL,
+     duration_ms INTEGER NOT NULL DEFAULT 0,
+     error_message TEXT,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {mcp_call_logs_time_idx} ON {mcp_call_logs}(created_at)`,
+
+  // 4. MCP 外部副作用工具持久化幂等与结果未知保护账本
+  `CREATE TABLE IF NOT EXISTS {mcp_idempotency} (
+     idempotency_key TEXT PRIMARY KEY,
+     server_id TEXT NOT NULL,
+     tool_name TEXT NOT NULL,
+     run_id TEXT NOT NULL,
+     call_id TEXT NOT NULL,
+     args_hash TEXT NOT NULL,
+     side_effect TEXT NOT NULL,
+     status TEXT NOT NULL,
+     result_json TEXT,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {mcp_idempotency_time_idx} ON {mcp_idempotency}(created_at)`,
+
+  // ================================================================
+  // 小满 Harness V1.2（接口与表结构预留）：RAG 知识库（独立于长期记忆生命周期）
+  // ================================================================
+
+  `CREATE TABLE IF NOT EXISTS {knowledge_bases} (
+     id TEXT PRIMARY KEY,
+     name TEXT NOT NULL,
+     description TEXT NOT NULL DEFAULT '',
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     owner_user_id TEXT NOT NULL,
+     chunk_strategy TEXT NOT NULL DEFAULT 'recursive',
+     chunk_size_tokens INTEGER NOT NULL DEFAULT 512,
+     chunk_overlap_tokens INTEGER NOT NULL DEFAULT 64,
+     status TEXT NOT NULL DEFAULT 'active',
+     document_count INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+
+  `CREATE TABLE IF NOT EXISTS {knowledge_documents} (
+     id TEXT PRIMARY KEY,
+     kb_id TEXT NOT NULL,
+     title TEXT NOT NULL,
+     filename TEXT NOT NULL,
+     format TEXT NOT NULL,
+     mime_type TEXT NOT NULL,
+     byte_size INTEGER NOT NULL DEFAULT 0,
+     sha256 TEXT NOT NULL,
+     r2_key TEXT,
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     uploaded_by TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'pending',
+     parser_version TEXT NOT NULL DEFAULT 'v1',
+     chunk_count INTEGER NOT NULL DEFAULT 0,
+     error_message TEXT,
+     metadata_json TEXT NOT NULL DEFAULT '{}',
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {knowledge_docs_kb_idx} ON {knowledge_documents}(kb_id, status)`,
+
+  `CREATE TABLE IF NOT EXISTS {document_chunks} (
+     id TEXT PRIMARY KEY,
+     document_id TEXT NOT NULL,
+     kb_id TEXT NOT NULL,
+     chunk_index INTEGER NOT NULL,
+     content TEXT NOT NULL,
+     token_estimate INTEGER NOT NULL DEFAULT 0,
+     heading_path_json TEXT NOT NULL DEFAULT '[]',
+     page_number INTEGER,
+     char_start INTEGER,
+     char_end INTEGER,
+     entities_json TEXT NOT NULL DEFAULT '[]',
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     embedding_model TEXT,
+     vector_synced INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {doc_chunks_doc_idx} ON {document_chunks}(document_id, chunk_index)`,
+  `CREATE INDEX IF NOT EXISTS {doc_chunks_scope_idx} ON {document_chunks}(scope_type, scope_id)`,
+
+  `CREATE TABLE IF NOT EXISTS {chunk_vectors} (
+     chunk_id TEXT PRIMARY KEY,
+     scope_type TEXT NOT NULL,
+     scope_id TEXT NOT NULL,
+     privacy_level TEXT NOT NULL DEFAULT 'group_shared',
+     dimensions INTEGER NOT NULL,
+     model TEXT NOT NULL,
+     vector_json TEXT NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {chunk_vectors_scope_idx} ON {chunk_vectors}(scope_type, scope_id)`,
+
+  // ================================================================
+  // 小满 Artifact Engine V1.0：文件元数据、版本、任务与交付幂等账本
+  // ================================================================
+
+  // 1. 文件权威主表（严格绑定 user_id 隔离）
+  `CREATE TABLE IF NOT EXISTS {artifacts} (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     conversation_id TEXT NOT NULL,
+     filename TEXT NOT NULL,
+     format TEXT NOT NULL,
+     mime_type TEXT NOT NULL,
+     r2_key TEXT NOT NULL,
+     file_size INTEGER NOT NULL,
+     checksum TEXT NOT NULL,
+     current_version INTEGER NOT NULL DEFAULT 1,
+     status TEXT NOT NULL DEFAULT 'ready',
+     expires_at INTEGER,
+     metadata_json TEXT NOT NULL DEFAULT '{}',
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifacts_user_idx} ON {artifacts}(user_id, status, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS {artifacts_conv_idx} ON {artifacts}(conversation_id, status, updated_at)`,
+
+  // 2. 文件不可变版本历史表
+  `CREATE TABLE IF NOT EXISTS {artifact_versions} (
+     id TEXT PRIMARY KEY,
+     artifact_id TEXT NOT NULL,
+     version INTEGER NOT NULL,
+     r2_key TEXT NOT NULL,
+     file_size INTEGER NOT NULL,
+     checksum TEXT NOT NULL,
+     change_summary TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifact_versions_art_idx} ON {artifact_versions}(artifact_id, version)`,
+
+  // 3. 文件生成/编辑/转换/质检任务与耗时基准审计表
+  `CREATE TABLE IF NOT EXISTS {artifact_jobs} (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     conversation_id TEXT NOT NULL DEFAULT '',
+     artifact_id TEXT,
+     operation TEXT NOT NULL,
+     status TEXT NOT NULL,
+     duration_ms INTEGER NOT NULL DEFAULT 0,
+     metrics_json TEXT NOT NULL DEFAULT '{}',
+     error_message TEXT,
+     started_at INTEGER NOT NULL,
+     completed_at INTEGER
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifact_jobs_user_idx} ON {artifact_jobs}(user_id, started_at)`,
+
+  // 4. QQ 文件交付幂等防重与状态记录表
+  `CREATE TABLE IF NOT EXISTS {artifact_deliveries} (
+     delivery_key TEXT PRIMARY KEY,
+     artifact_id TEXT NOT NULL,
+     version INTEGER NOT NULL,
+     user_id TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     scene TEXT NOT NULL,
+     run_id TEXT NOT NULL,
+     status TEXT NOT NULL,
+     message_id TEXT,
+     file_size INTEGER NOT NULL DEFAULT 0,
+     duration_ms INTEGER NOT NULL DEFAULT 0,
+     error_message TEXT,
+     created_at INTEGER NOT NULL
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifact_deliveries_time_idx} ON {artifact_deliveries}(created_at)`,
+
+  // 5. 未绑定 R2 的本地/轻量部署内联二进制暂存兜底表（绑定 R2 时优先走 R2）
+  `CREATE TABLE IF NOT EXISTS {artifact_inline_blobs} (
+     r2_key TEXT PRIMARY KEY,
+     data_base64 TEXT NOT NULL,
+     content_type TEXT NOT NULL,
+     byte_size INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
    ) WITHOUT ROWID`,
 ] as const

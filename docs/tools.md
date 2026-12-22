@@ -18,6 +18,11 @@
 | `schedule.create` | 3 | 工作区写 | `enable_schedule`（**默认关**） |
 | `schedule.list` | 1 | 无 | `enable_schedule` |
 | `schedule.cancel` | 3 | 工作区写 | `enable_schedule` |
+| `memory.remember` | 1 | 工作区写 | `enable_memory`（**默认开**），身份强制绑定当前说话人 |
+| `memory.search` | 1 | 无 | `enable_memory`，仅检索当前会话授权作用域 |
+| `memory.update` | 1 | 工作区写 | `enable_memory`，仅可修改本人或授权记忆 |
+| `memory.forget` | 1 | 工作区写 | `enable_memory`，删除记忆并同步清理向量索引 |
+| `mcp.<server>.<tool>` | 依注解默认 1 或 3 | 依注解默认无或外部写 | `enable_mcp`（**默认开**）且管理员在「MCP 服务」页启用并握手发现 |
 | `skills.*` | — | — | 见 [Skills](./skills.md) |
 
 > **`enable_vfs` 默认是开的，且不要求 R2。** 没绑 R2 时走「轻量模式」：
