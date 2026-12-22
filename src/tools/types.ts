@@ -115,6 +115,8 @@ export interface ToolExecutionContext {
   input: unknown
   /** 时区，time 工具用 */
   timezone: string
+  /** 当前入站消息携带的附件清单（供 `artifact.read` 安全读取用户上传文档，模型不可伪造） */
+  inboundAttachments?: readonly import('../types.js').MessageAttachment[]
   /** 允许执行 dangerous 工具（用户已确认过） */
   allowDangerous?: boolean
   /** 允许执行指定的 dangerous 工具名列表（比全局 allowDangerous 更收敛） */
@@ -147,6 +149,10 @@ export interface OutboundMedia {
   filename?: string
   /** 可选的说明文字，会和媒体一起发出 */
   caption?: string
+  /** 受管 Artifact 引用 ID（不在 DO 检查点里塞大体积 base64，在交付阶段由 `ArtifactDelivery` 按权限读取并发送） */
+  artifactId?: string
+  /** 受管 Artifact 指定版本号（缺省发送当前最新版本） */
+  artifactVersion?: number
 }
 
 export interface ToolResult {

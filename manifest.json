@@ -315,6 +315,12 @@
         "description": "允许连接管理员配置的远程 Streamable HTTP MCP 服务，自动发现工具并交给模型自主调用",
         "default": true
       },
+      "enable_artifacts": {
+        "type": "boolean",
+        "title": "启用专业文件生成与交付",
+        "description": "允许小满自动匹配专业技能并生成、读取、编辑、转换、质检与通过 QQ 发送 Word(DOCX)、PDF、PPT(PPTX)、Excel(XLSX) 文件（正式文件保留 7 天，临时文件保留 24 小时）",
+        "default": true
+      },
       "enable_audit": {
         "type": "boolean",
         "title": "记录工具调用",
@@ -490,6 +496,7 @@
     "enable_skills": false,
     "enable_memory": true,
     "enable_mcp": true,
+    "enable_artifacts": true,
     "enable_audit": false,
     "show_typing": true,
     "isolate_sessions": false,

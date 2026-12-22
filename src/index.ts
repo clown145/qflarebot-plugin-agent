@@ -29,7 +29,7 @@ import { configSchema, defaultConfig } from './config/index.js'
 import { Agent } from './do/agent-object.js'
 import type { InboundMessage } from './types.js'
 import type { LLMService } from './llm/contract.js'
-import { dayKey, executeRun, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
+import { dayKey, ensureArtifactEngineReady, executeRun, hasR2, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
 import { coreTools } from './agent/plugin-tool-adapter.js'
 import { conversationKey, isTextMessage, toInboundMessage } from './agent/inbound.js'
 import { decideWake } from './agent/wake.js'
@@ -66,6 +66,7 @@ import {
 } from './plugin-tools.js'
 import type { AgentService } from './agent-service.js'
 import { getSkill, listSkills } from './skills/store.js'
+import { SkillRegistry } from './skills/index.js'
 import { createMemoryEngineFromContext } from './memory/engine.js'
 import { MCPConfigStore } from './mcp/config-store.js'
 
@@ -478,9 +479,12 @@ export default definePlugin<AgentConfig>({
         }
         const arg = argText.trim()
 
-        // 不带参数：列目录（与注入给模型的目录同源）
+        // 不带参数：列目录（同时展示内置 Agent Skills 与管理页自定义技能）
         if (!arg) {
-          const skills = await listSkills(ctx.db).catch(() => [])
+          const registry = new SkillRegistry({ db: ctx.db })
+          const skills = await registry
+            .listMetadata({ includeDisabled: false })
+            .catch(async () => listSkills(ctx.db).catch(() => []))
           if (skills.length === 0) return '还没有配置任何技能。可以在插件页面里添加。'
           return [
             '可用技能：',
@@ -494,14 +498,19 @@ export default definePlugin<AgentConfig>({
         const [id, ...rest] = arg.split(/\s+/)
         const task = rest.join(' ').trim()
         try {
-          const skill = await getSkill(ctx.db, id ?? '')
-          if (!skill) return `没有找到技能「${id}」。`
+          const registry = new SkillRegistry({ db: ctx.db })
+          const doc = await registry.readSkillDocument(id ?? '').catch(() => null)
+          const fallback = !doc ? await getSkill(ctx.db, id ?? '').catch(() => null) : null
+          const resolvedName = doc?.metadata.name ?? fallback?.metadata.name
+          const resolvedDesc = doc?.metadata.description ?? fallback?.metadata.description
+          const resolvedId = doc?.id ?? fallback?.id
+          if (!resolvedId) return `没有找到技能「${id}」。`
           if (!task) {
             return [
-              `技能：${skill.metadata.name}（${skill.id}）`,
-              skill.metadata.description,
+              `技能：${resolvedName}（${resolvedId}）`,
+              resolvedDesc ?? '',
               '',
-              '用它：/skill ' + skill.id + ' <你的任务>',
+              '用它：/skill ' + resolvedId + ' <你的任务>',
             ].join('\n')
           }
           // 命令由框架消费后不会再分发给聊天事件；带任务时直接进入同一条入站路径，保留引用和附件。
@@ -559,6 +568,7 @@ export default definePlugin<AgentConfig>({
           }
           await maybePruneAudit(ctx, now, cfg)
           await maybePruneMcpRecords(ctx)
+          await maybePruneArtifacts(ctx, now)
         }
         await serviceConversationObjects(ctx, startedAt)
         await maybeFlushMemoryQueue(ctx, startedAt, cfg)
@@ -1031,6 +1041,22 @@ async function maybePruneMcpRecords(ctx: PluginContext<AgentConfig>): Promise<vo
     await store.pruneOldRecords(AUDIT_RETENTION_MS)
   } catch (error) {
     ctx.logger.debug('清理过期 MCP 日志跳过', { error: String(error) })
+  }
+}
+
+/**
+ * 清理过期的受管正式交付文件（自 `created_at` 起保留 7 天）与临时/转换中间文件（保留 24 小时）。
+ */
+async function maybePruneArtifacts(ctx: PluginContext<AgentConfig>, now: number): Promise<void> {
+  try {
+    const r2Ok = await hasR2(ctx)
+    const engine = await ensureArtifactEngineReady(ctx, r2Ok, ctx.logger)
+    const pruned = await engine.service.pruneLifecycle(now)
+    if (pruned.expiredArtifacts > 0 || pruned.tempObjects > 0) {
+      ctx.logger.info('清理过期 Artifact 文件与临时对象', pruned)
+    }
+  } catch (error) {
+    ctx.logger.debug('清理过期 Artifact 文件跳过', { error: String(error) })
   }
 }
 

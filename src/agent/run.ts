@@ -38,8 +38,26 @@ import { bumpDailyStats, getToolSettings, recordToolAudit } from '../store/d1.js
 import { getPersonaBinding, resolvePersona } from '../persona.js'
 import { resolveConfig } from '../effective-config.js'
 import { BLOCKED_REPLY, checkContent, parseKeywords } from './safety.js'
-import { getSkill, listSkills, type LoadedSkill, type SkillCatalogItem } from '../skills/store.js'
+import { getSkill, listSkills, type LoadedSkill } from '../skills/store.js'
 import { parseSkillCommand } from '../skills/context.js'
+import {
+  SkillLoader,
+  SkillRegistry,
+  SkillSelector,
+  createSkillTools,
+  type SkillActor,
+  type SkillDiscoveryMetadata,
+  type SkillDocument,
+  type SkillRuntimeSessionState,
+} from '../skills/index.js'
+import {
+  applyArtifactMigrations,
+  createArtifactEngine,
+  createArtifactTools,
+  type ArtifactConverterConfig,
+  type ArtifactEngineBundle,
+  type ArtifactFormat,
+} from '../artifacts/index.js'
 import { buildFragmentBlock, listActiveFragments } from '../prompt-fragments.js'
 import { loadFrameworkTools } from './plugin-tool-adapter.js'
 import { createMemoryEngineFromContext, type MemoryEngine } from '../memory/engine.js'
@@ -188,7 +206,10 @@ async function runLoopOnce(input: {
 
   // R2 探测放在这里（而不是 buildRegistry 里）是因为它是异步的，而 buildRegistry
   // 被设计成同步、好测。探测结果在 isolate 内缓存，正常对话不会多出往返。
-  const r2Ready = config.enable_tools && config.enable_vfs ? await hasR2(ctx) : false
+  const r2Ready =
+    config.enable_tools && (config.enable_vfs || config.enable_artifacts)
+      ? await hasR2(ctx)
+      : false
 
   // 工具栏开关：读取失败时保留内置工具的默认行为，插件工具保持关闭。
   const toolSettings = await getToolSettings(ctx.db).catch(() => undefined)
@@ -198,6 +219,18 @@ async function runLoopOnce(input: {
     cachedMemoryEngine ??= createMemoryEngineFromContext(ctx)
     return cachedMemoryEngine
   }
+
+  let cachedArtifactEngine: Promise<ArtifactEngineBundle> | undefined
+  const converterConfig = extractConverterToolConfig(toolSettings?.config ?? {})
+  const getArtifactEngine = (): Promise<ArtifactEngineBundle> => {
+    cachedArtifactEngine ??= ensureArtifactEngineReady(ctx, r2Ready, logger, converterConfig)
+    return cachedArtifactEngine
+  }
+
+  const skillRegistry = new SkillRegistry(hasQueryableDb(ctx.db) ? { db: ctx.db } : {})
+  const skillLoader = new SkillLoader(skillRegistry)
+  const skillSelector = new SkillSelector()
+  const skillSessionState: SkillRuntimeSessionState = { activeSkillIds: new Set() }
 
   const mcpGateway =
     config.enable_tools && config.enable_mcp && hasQueryableDb(ctx.db)
@@ -226,37 +259,45 @@ async function runLoopOnce(input: {
       {
         ...(mcpGateway ? { mcpGateway } : {}),
         getMemoryEngine,
+        getArtifactEngine,
+        skillRegistry,
+        skillLoader,
+        skillSessionState,
+        ...(persona.allowedSkills !== undefined ? { allowedSkills: persona.allowedSkills } : {}),
       },
     )
 
-    // 技能：**渐进披露**。
+    // 技能引擎（Skills Engine V1.0）：**三级渐进式披露 + 自动选择**。
     //
-    // 每轮只带目录（≤40 行 `id: 描述`，固定的小开销），
-    // 完整正文只在用户显式 `/skill <id> <任务>` 激活时才注入（用到才付的大开销）。
-    // 读失败同样不该中断对话——技能是增强，不是必需品。
-    let skillCatalog: SkillCatalogItem[] = []
+    // - Layer 1（Metadata）：`enable_skills` 开启时每轮注入轻量元数据目录（跨轮稳定，不破坏前缀缓存）；
+    // - Layer 2（SKILL.md）：支持用户显式 `/skill <id> <任务>`，以及根据自然语言需求自动选择最小充分技能集合（如 `academic-writer + docx`、`business-analyst + pptx`）；
+    // - Layer 3（Resources）：仅在模型调用 `skills.get` 时按需读取 `references/`、`scripts/`、`assets/`。
+    let skillDiscoveryCatalog: SkillDiscoveryMetadata[] = []
+    let loadedSkills: SkillDocument[] = []
     let activeSkill: LoadedSkill | undefined
     let effectiveMessage = message
-    if (!hasCheckpointMessages && config.enable_skills) {
-      skillCatalog = await listSkills(ctx.db).catch(() => [])
 
-      // 人格的可见技能白名单（AstrBot Persona.skills）。
-      // `undefined` = 不限；数组（含空）才过滤 —— 两者含义相反，不能写成 `?? []`。
-      //
-      // 只过滤目录不够：用户仍可能手动 `/skill <id>` 激活一个被挡掉的技能，
-      // 所以**激活路径也要判**。否则白名单只是「不显示」，不是「不能用」。
+    const skillsRuntimeEnabled = config.enable_skills || config.enable_artifacts
+    if (!hasCheckpointMessages && skillsRuntimeEnabled) {
+      const skillActor: SkillActor = {
+        userId: message.userId,
+        role: message.memberRole ?? 'unknown',
+        scene: message.scene,
+        isBotAdmin: (ctx.botAdmins ?? []).includes(message.userId),
+        ...(persona.allowedSkills !== undefined ? { allowedSkills: persona.allowedSkills } : {}),
+      }
+
       const visibleSkill = (id: string): boolean =>
         persona.allowedSkills === undefined || persona.allowedSkills.includes(id)
 
-      if (persona.allowedSkills !== undefined) {
-        skillCatalog = skillCatalog.filter((skill) => visibleSkill(skill.id))
+      const availableSkills = await skillLoader.discoverMetadata(skillActor).catch(() => [])
+      if (config.enable_skills) {
+        skillDiscoveryCatalog = availableSkills
       }
 
-      const activated = parseSkillCommand(message.text)
+      const activated = config.enable_skills ? parseSkillCommand(message.text) : undefined
       if (activated) {
         if (!visibleSkill(activated.skillId)) {
-          // 明确告知而不是静默当普通消息：用户以为激活了、实际没有，
-          // 后面的回答会完全跑偏，比直接说清楚更糟。
           logger.warn('技能不在当前人格的可见范围内', {
             skillId: activated.skillId,
             persona: persona.name,
@@ -266,17 +307,83 @@ async function runLoopOnce(input: {
             text: `（技能 ${activated.skillId} 在当前人格下不可用）${activated.userText || ''}`.trim(),
           }
         } else {
-          const found = await getSkill(ctx.db, activated.skillId).catch(() => null)
-          if (found) {
-            activeSkill = found
-            // `/skill` 这段不该进模型，替换成任务正文。没有正文时给一句兜底，
-            // 否则会发一条空的 user 消息（部分 provider 直接 400）。
+          const loadedDoc = await skillLoader.loadSkill(skillActor, activated.skillId).catch(() => null)
+          if (loadedDoc) {
+            loadedSkills = [loadedDoc]
+            skillSessionState.activeSkillIds.add(loadedDoc.id)
             effectiveMessage = {
               ...message,
               text: activated.userText || '请按这个技能说明执行。',
             }
           } else {
-            logger.warn('技能不存在，按普通消息处理', { skillId: activated.skillId })
+            // 兼容直接写在旧 {skills} 表但未命中内置表的回退读取
+            const found = hasQueryableDb(ctx.db)
+              ? await getSkill(ctx.db, activated.skillId).catch(() => null)
+              : null
+            if (found) {
+              activeSkill = found
+              effectiveMessage = {
+                ...message,
+                text: activated.userText || '请按这个技能说明执行。',
+              }
+            } else {
+              logger.warn('技能不存在，按普通消息处理', { skillId: activated.skillId })
+            }
+          }
+        }
+      } else if (availableSkills.length > 0 && message.text.trim().length > 0) {
+        // 自动识别自然语言任务需求并加载最小充分技能集合（如「把刚才的 Word 转 PDF」自动选 docx + pdf）
+        let recentFormats: ArtifactFormat[] = []
+        if (
+          config.enable_artifacts &&
+          hasQueryableDb(ctx.db) &&
+          message.userId &&
+          message.userId !== 'scheduler'
+        ) {
+          recentFormats = await getArtifactEngine()
+            .then((eng) =>
+              eng.service.list(
+                {
+                  userId: message.userId,
+                  conversationId: message.conversation,
+                  scene: message.scene,
+                  targetId: message.targetId,
+                },
+                { currentConversationOnly: true, limit: 5 },
+              ),
+            )
+            .then((list) => [...new Set(list.map((a) => a.format))])
+            .catch(() => [])
+        }
+
+        const nonImageAttachments = message.attachments
+          .filter((a) => a.type !== 'image')
+          .map((a) => ({
+            ...(a.filename ? { filename: a.filename } : {}),
+            ...(a.contentType ? { contentType: a.contentType } : {}),
+            type: a.type,
+          }))
+
+        const selection = skillSelector.select(availableSkills, {
+          text: message.text,
+          ...(nonImageAttachments.length ? { attachments: nonImageAttachments } : {}),
+          ...(recentFormats.length ? { recentFormats } : {}),
+        })
+
+        if (selection.skillIds.length > 0) {
+          const batch = await skillLoader
+            .loadSkills(skillActor, selection.skillIds)
+            .catch(() => ({ loaded: [], skipped: [] }))
+          loadedSkills = batch.loaded
+          for (const doc of batch.loaded) {
+            skillSessionState.activeSkillIds.add(doc.id)
+          }
+          if (batch.loaded.length > 0) {
+            logger.info('Skills 自动选择并按需激活', {
+              conversation: message.conversation,
+              selected: batch.loaded.map((d) => d.id),
+              reasons: selection.reasons,
+            })
           }
         }
       }
@@ -339,7 +446,8 @@ async function runLoopOnce(input: {
       exposeSenderId: config.expose_sender_id,
       exposeDatetime: config.expose_datetime,
       ...(persona.beginDialogs.length ? { beginDialogs: persona.beginDialogs } : {}),
-      ...(skillCatalog.length ? { skillCatalog } : {}),
+      ...(skillDiscoveryCatalog.length ? { skillDiscoveryCatalog } : {}),
+      ...(loadedSkills.length ? { loadedSkills } : {}),
       ...(activeSkill ? { activeSkill } : {}),
       ...(memoryContext ? { memoryContext } : {}),
       // 摘要只在 summary 模式下带：truncate / off 的用户不该多花一次 DO 读
@@ -403,6 +511,7 @@ async function runLoopOnce(input: {
         runId,
         stepId: `step-${runId}`,
         timezone: config.timezone,
+        ...(message.attachments.length ? { inboundAttachments: message.attachments } : {}),
         allowDangerous: input.allowDangerous || message.allowDangerous,
         ...(message.allowedDangerousTools?.length
           ? { allowedDangerousTools: message.allowedDangerousTools }
@@ -619,6 +728,8 @@ export async function executeRun(
     // 媒体本身不过内容安全（那是二进制），但 caption 会过。
     let replied = false
     let failedMediaCount = 0
+    const failedMediaDetails: string[] = []
+    let deliveryArtifactEngine: ArtifactEngineBundle | undefined
     // 每条投递前持久化游标；中断后不盲目重复发送结果未知的消息。
     const delivery = checkpoint?.delivery ?? { media: 0, text: false }
     if (checkpoint) checkpoint.delivery = delivery
@@ -630,6 +741,55 @@ export async function executeRun(
         await saveCheckpoint(checkpoint)
       }
       await checkCancelled()
+
+      // 受管 Artifact 文件统一走 `ArtifactDelivery`（权限核验 + 7天过期校验 + 15MB大小限制 + 幂等防重 + 超时重试 + 绝不暴露公开R2链接）
+      if (item.artifactId) {
+        if (!reply.media || !hasQueryableDb(ctx.db)) {
+          logger.warn('回复通道不支持受管文件富媒体交付', {
+            artifactId: item.artifactId,
+            filename: item.filename,
+          })
+          failedMediaCount += 1
+          failedMediaDetails.push(
+            `文件 "${item.filename ?? item.artifactId}" 无法在当前回复通道发送`,
+          )
+          continue
+        }
+        if (!deliveryArtifactEngine) {
+          const r2Ok = await hasR2(ctx)
+          deliveryArtifactEngine = await ensureArtifactEngineReady(
+            ctx,
+            r2Ok,
+            logger,
+            undefined,
+            deps.retryDelayMs ?? 200,
+          )
+        }
+        const delivered = await deliveryArtifactEngine.delivery.deliver({
+          actor: {
+            userId: message.userId,
+            conversationId: message.conversation,
+            scene: message.scene,
+            targetId: message.targetId,
+            runId,
+            isBotAdmin: (ctx.botAdmins ?? []).includes(message.userId),
+          },
+          artifactId: item.artifactId,
+          ...(item.artifactVersion !== undefined ? { version: item.artifactVersion } : {}),
+          ...(item.caption ? { caption: item.caption } : {}),
+          sendMedia: (mediaPayload) => reply.media!(mediaPayload),
+        })
+        if (delivered.ok) {
+          replied = true
+        } else {
+          failedMediaCount += 1
+          if (delivered.errorMessage) {
+            failedMediaDetails.push(delivered.errorMessage)
+          }
+        }
+        continue
+      }
+
       if (!reply.media) {
         logger.warn('回复通道不支持媒体，退化为纯文本链接', { type: item.type })
         const fallback = item.url ? `${item.caption ?? ''} ${item.url}`.trim() : (item.caption ?? '')
@@ -681,14 +841,20 @@ export async function executeRun(
         logger.warn('出站内容命中安全关键词，已拦截', { conversation: message.conversation })
         replied = (await reply(BLOCKED_REPLY).catch(() => false)) || replied
       } else if (outbound) {
+        const reasonSuffix = failedMediaDetails.length
+          ? `：${failedMediaDetails.join('；')}`
+          : '，请稍后重试'
         const text =
           failedMediaCount > 0
-            ? `${outbound.text}\n\n（注：有 ${failedMediaCount} 个媒体附件发送失败，请稍后重试）`
+            ? `${outbound.text}\n\n（注：有 ${failedMediaCount} 个媒体附件发送失败${reasonSuffix}）`
             : outbound.text
         replied = (await reply(text)) || replied
       } else {
+        const reasonSuffix = failedMediaDetails.length
+          ? `：${failedMediaDetails.join('；')}`
+          : '，请稍后重试。'
         replied =
-          (await reply(`有 ${failedMediaCount} 个媒体附件发送失败，请稍后重试。`).catch(() => false)) ||
+          (await reply(`有 ${failedMediaCount} 个媒体附件发送失败${reasonSuffix}`).catch(() => false)) ||
           replied
       }
     }
@@ -929,6 +1095,53 @@ export async function hasR2(ctx: PluginContext<AgentConfig>): Promise<boolean> {
 export interface BuildRegistryExtras {
   mcpGateway?: MCPGateway
   getMemoryEngine?: () => Promise<MemoryEngine>
+  getArtifactEngine?: () => Promise<ArtifactEngineBundle>
+  skillRegistry?: SkillRegistry
+  skillLoader?: SkillLoader
+  skillSessionState?: SkillRuntimeSessionState
+  allowedSkills?: readonly string[]
+}
+
+const migratedArtifactDbs = new WeakSet<object>()
+
+function extractConverterToolConfig(
+  toolConfig: Record<string, Record<string, string>>,
+): ArtifactConverterConfig {
+  const conv = toolConfig['artifact.convert'] ?? {}
+  const artifactWorkerUrl = conv['artifactWorkerUrl']?.trim()
+  const gotenbergUrl = conv['gotenbergUrl']?.trim()
+  const apiKey = conv['apiKey']?.trim()
+  return {
+    ...(artifactWorkerUrl ? { artifactWorkerUrl } : {}),
+    ...(gotenbergUrl ? { gotenbergUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+  }
+}
+
+export async function ensureArtifactEngineReady(
+  ctx: PluginContext<AgentConfig>,
+  r2Ready: boolean,
+  logger: Logger,
+  converterConfig?: ArtifactConverterConfig,
+  deliveryRetryDelayMs?: number,
+): Promise<ArtifactEngineBundle> {
+  const dbObj = ctx.db as unknown as object
+  if (
+    dbObj &&
+    typeof (ctx.db as unknown as { exec?: unknown }).exec === 'function' &&
+    !migratedArtifactDbs.has(dbObj)
+  ) {
+    await applyArtifactMigrations(ctx.db).catch(() => undefined)
+    migratedArtifactDbs.add(dbObj)
+  }
+  return createArtifactEngine({
+    db: ctx.db,
+    ...(ctx.r2 ? { r2: ctx.r2 } : {}),
+    r2Ready,
+    logger,
+    ...(converterConfig ? { converterConfig } : {}),
+    ...(deliveryRetryDelayMs !== undefined ? { deliveryRetryDelayMs } : {}),
+  })
 }
 
 function hasQueryableDb(db: unknown): boolean {
@@ -1001,6 +1214,34 @@ export async function buildRegistry(
     const memoryEngineGetter =
       extras?.getMemoryEngine ?? (() => createMemoryEngineFromContext(ctx))
     tools.push(...createMemoryTools(memoryEngineGetter))
+  }
+
+  if (config.enable_skills || config.enable_artifacts) {
+    const sRegistry =
+      extras?.skillRegistry ?? new SkillRegistry(hasQueryableDb(ctx.db) ? { db: ctx.db } : {})
+    const sLoader = extras?.skillLoader ?? new SkillLoader(sRegistry)
+    tools.push(
+      ...createSkillTools({
+        registry: sRegistry,
+        loader: sLoader,
+        botAdmins: ctx.botAdmins ?? [],
+        ...(extras?.allowedSkills !== undefined ? { allowedSkills: extras.allowedSkills } : {}),
+        ...(extras?.skillSessionState ? { sessionState: extras.skillSessionState } : {}),
+      }),
+    )
+  }
+
+  if (config.enable_artifacts) {
+    const converterCfg = extractConverterToolConfig(toolConfig)
+    const artifactEngineGetter =
+      extras?.getArtifactEngine ??
+      (() => ensureArtifactEngineReady(ctx, r2Ready, ctx.logger, converterCfg))
+    tools.push(
+      ...createArtifactTools({
+        getService: async () => (await artifactEngineGetter()).service,
+        botAdmins: ctx.botAdmins ?? [],
+      }),
+    )
   }
 
   // 目录和执行均由框架提供；凭据只在闭包中传递，不进入模型提示词。

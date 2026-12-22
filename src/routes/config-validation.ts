@@ -29,6 +29,7 @@ export function validateConfigField(
     'enable_skills',
     'enable_memory',
     'enable_mcp',
+    'enable_artifacts',
     'enable_audit',
     'show_typing',
     'friend_needs_wake_prefix',

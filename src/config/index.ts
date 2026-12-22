@@ -131,6 +131,9 @@ export interface AgentConfig {
   /** 远程 MCP Gateway 开关（Streamable HTTP 工具自动发现与调用） */
   enable_mcp: boolean
 
+  /** 文件生成、转换、质检与 QQ 交付引擎开关（DOCX / PDF / PPTX / XLSX） */
+  enable_artifacts: boolean
+
   /** 是否把工具调用记进 D1（排障用，吃额度，默认关） */
   enable_audit: boolean
 
@@ -255,6 +258,7 @@ export const defaultConfig: AgentConfig = {
   enable_skills: false,
   enable_memory: true,
   enable_mcp: true,
+  enable_artifacts: true,
   enable_audit: false,
   show_typing: true,
   isolate_sessions: false,
@@ -354,6 +358,13 @@ export const configSchema = {
       description:
         '允许连接管理员配置的远程 Streamable HTTP MCP 服务，自动发现工具并交给模型自主调用',
       default: defaultConfig.enable_mcp,
+    },
+    enable_artifacts: {
+      type: 'boolean',
+      title: '启用专业文件生成与交付',
+      description:
+        '允许小满自动匹配专业技能并生成、读取、编辑、转换、质检与通过 QQ 发送 Word(DOCX)、PDF、PPT(PPTX)、Excel(XLSX) 文件（正式文件保留 7 天，临时文件保留 24 小时）',
+      default: defaultConfig.enable_artifacts,
     },
     enable_audit: {
       type: 'boolean',
