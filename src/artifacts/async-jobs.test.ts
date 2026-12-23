@@ -28,6 +28,7 @@ describe('artifact async job queue', () => {
       targetId: 'user-1',
       runId: 'run-1',
       format: 'docx',
+      deliver: true,
       filename: 'speaking-test.docx',
       spec: { title: 'Speaking test', blocks: [{ type: 'paragraph', text: 'Hello' }] },
     })
@@ -48,6 +49,7 @@ describe('artifact async job queue', () => {
       targetId: 'group-1',
       runId: 'run-2',
       format: 'docx',
+      deliver: true,
       spec: { title: 'Queued', blocks: [{ type: 'paragraph', text: 'Persisted' }] },
     })
     const claimed = await claimArtifactJob(database)
