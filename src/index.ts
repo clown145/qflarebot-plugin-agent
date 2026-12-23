@@ -341,6 +341,7 @@ export default definePlugin<AgentConfig>({
           '/schedule [cancel <id>] — 查看/取消定时任务',
           '/persona [名字|off] — 查看/切换人格（群管理员）',
           '/status — 查看模型与工具状态',
+          '/file [create|edit|convert|export|list|status] — 文件中心',
           '/help — 就是这张清单',
         ]
         if (hasSkills) {
@@ -348,6 +349,85 @@ export default definePlugin<AgentConfig>({
         }
         lines.push('', '中文别名也认：/停、/帮助、/用量、/新对话、/菜单。')
         return lines.join('\n')
+      },
+    },
+
+    file: {
+      aliases: ['文件'],
+      description: '文件中心：创建、编辑、转换、交付及查询文件任务',
+      usage: '/file [create|edit|convert|export|list|status] [任务描述或 Job ID]',
+      async handler({ session, ctx, argText }) {
+        const [action = '', ...rest] = argText.trim().split(/\\s+/)
+        const detail = rest.join(' ').trim()
+        const conversation = conversationKey(session, (await resolveConfig(ctx)).isolate_sessions)
+
+        if (!action || action === 'help') {
+          return [
+            '文件中心：',
+            '/file create <需求> — 创建并交付文件',
+            '/file edit <需求> — 编辑已有文件',
+            '/file convert <需求> — 转换文件格式',
+            '/file export <需求> — 交付已有文件',
+            '/file list — 查看本会话最近文件任务',
+            '/file status <Job ID> — 查看任务状态',
+            '也可以直接用自然语言要求小满处理文件。',
+          ].join('\\n')
+        }
+
+        if (action === 'list') {
+          const rows = await ctx.db.all<{
+            id: string; format: string; status: string; filename: string | null; updated_at: number
+          }>(
+            `SELECT id, format, status, filename, updated_at
+             FROM {artifact_async_jobs}
+             WHERE user_conversation = ?
+             ORDER BY created_at DESC LIMIT 10`,
+            conversation,
+          )
+          if (!rows.length) return '本会话暂时没有文件任务。'
+          return ['最近文件任务：', ...rows.map(row =>
+            `- ${row.id} | ${row.format.toUpperCase()} | ${row.status} | ${row.filename ?? '未命名'}`,
+          )].join('\\n')
+        }
+
+        if (action === 'status') {
+          if (!detail) return '用法：/file status <Job ID>'
+          const row = await ctx.db.first<{
+            id: string; format: string; status: string; filename: string | null;
+            error_message: string | null; artifact_id: string | null; updated_at: number
+          }>(
+            `SELECT id, format, status, filename, error_message, artifact_id, updated_at
+             FROM {artifact_async_jobs}
+             WHERE id = ? AND user_conversation = ? LIMIT 1`,
+            detail,
+            conversation,
+          )
+          if (!row) return '没有找到该任务，或任务不属于当前会话。'
+          return [
+            `任务：${row.id}`,
+            `格式：${row.format.toUpperCase()}`,
+            `状态：${row.status}`,
+            `文件：${row.filename ?? '生成中'}`,
+            ...(row.artifact_id ? [`Artifact ID：${row.artifact_id}`] : []),
+            ...(row.error_message ? [`错误：${row.error_message}`] : []),
+          ].join('\\n')
+        }
+
+        const operations: Record<string, string> = {
+          create: '创建文件',
+          edit: '编辑文件',
+          convert: '转换文件格式',
+          export: '交付文件',
+        }
+        const operation = operations[action]
+        if (!operation) return '未知操作。使用 /file help 查看文件中心命令。'
+        if (!detail) return `用法：/file ${action} <具体需求>`
+        await handleMessage(
+          session,
+          ctx,
+          `请通过文件引擎${operation}，按以下要求处理：\\n${detail}\\n请使用异步文件任务流程；只有在任务真实完成并成功交付后，才能报告成功。`,
+        )
+        return undefined
       },
     },
 
