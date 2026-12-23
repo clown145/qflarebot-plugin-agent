@@ -58,6 +58,15 @@ export async function enqueueArtifactJob(db: PluginDB, input: ArtifactAsyncJobIn
 }
 
 export async function claimArtifactJob(db: PluginDB, now = Date.now()): Promise<ArtifactAsyncJob | null> {
+  // A worker may crash on its final allowed attempt. Once that lease expires,
+  // terminalize the row instead of leaving it stuck in "processing" forever.
+  await db.run(
+    `UPDATE {artifact_async_jobs}
+     SET status='failed', lease_until=NULL, error_message=COALESCE(error_message, ?), updated_at=?
+     WHERE status='processing' AND attempts >= ? AND lease_until IS NOT NULL AND lease_until <= ?`,
+    '任务在最后一次尝试期间中断，租约到期后停止重试', now, MAX_ATTEMPTS, now,
+  )
+
   const candidate = await db.first<ArtifactAsyncJob>(
     `SELECT * FROM {artifact_async_jobs}
      WHERE attempts < ? AND (
