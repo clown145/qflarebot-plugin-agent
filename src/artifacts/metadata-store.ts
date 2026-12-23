@@ -539,6 +539,34 @@ export class ArtifactMetadataStore {
     return record
   }
 
+  /**
+   * 在完成归属校验后更新文件的非内容元数据。
+   * Delivery Engine 映射信息属于文件元数据，不能绕过 owner 检查直接写入。
+   */
+  async updateArtifactMetadata(
+    artifactId: string,
+    actorUserId: string,
+    isBotAdmin: boolean | undefined,
+    patch: { metadata: Record<string, string | number | boolean>; updatedAt?: number },
+  ): Promise<ArtifactRecord> {
+    const existing = await this.requireOwnedArtifact(artifactId, actorUserId, isBotAdmin)
+    const updatedAt = patch.updatedAt ?? Date.now()
+    const metadata = { ...existing.metadata, ...patch.metadata }
+    const result = await this.db.run(
+      `UPDATE {artifacts}
+       SET metadata_json = ?, updated_at = ?
+       WHERE id = ? AND user_id = ? AND status = 'ready'`,
+      JSON.stringify(metadata),
+      updatedAt,
+      artifactId,
+      existing.userId,
+    )
+    if (result.changes !== 1) {
+      throw new ArtifactNotFoundError(artifactId)
+    }
+    return { ...existing, metadata, updatedAt }
+  }
+
   async getArtifact(
     artifactId: string,
     actorUserId: string,
