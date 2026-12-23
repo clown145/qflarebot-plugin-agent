@@ -130,6 +130,7 @@ describe('artifact async job queue', () => {
       targetId: 'user-3',
       runId: 'run-3',
       format: 'docx',
+      deliver: false,
       spec: { title: 'Retry', blocks: [{ type: 'paragraph', text: 'Retry me' }] },
     })
     const claimed = await claimArtifactJob(database)
