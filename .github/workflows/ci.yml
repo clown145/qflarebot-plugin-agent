@@ -44,7 +44,7 @@ jobs:
       - name: 构建 SDK 与 plugin-cli
         working-directory: QFlareBot
         run: |
-          pnpm install --frozen-lockfile --filter '@qqbot/plugin-cli...'
+          pnpm install --frozen-lockfile --filter '@qqbot/plugin-cli...' --filter '@xiaoman/delivery-engine...'
           pnpm --filter '@qqbot/plugin-cli...' build
 
       # tag 必须与 package.json 的 version 一致
