@@ -1100,7 +1100,7 @@ export async function executeRun(
  */
 const r2Available = new WeakMap<object, boolean>()
 
-export async export function hasR2(ctx: PluginContext<AgentConfig>): Promise<boolean> {
+export async function hasR2(ctx: PluginContext<AgentConfig>): Promise<boolean> {
   const r2 = ctx.r2 as ScopedR2 | undefined
   if (!r2) return false
 
@@ -1177,7 +1177,7 @@ export function extractDeliveryToolConfig(
   }
 }
 
-export export async function ensureArtifactEngineReady(
+export async function ensureArtifactEngineReady(
   ctx: PluginContext<AgentConfig>,
   r2Ready: boolean,
   logger: Logger,
