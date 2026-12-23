@@ -83,6 +83,44 @@ describe('artifact async job queue', () => {
     expect(recovered?.attempts).toBe(2)
   })
 
+  it('marks an expired lease on the final attempt as failed', async () => {
+    const database = db()
+    const id = await enqueueArtifactJob(database, {
+      userId: 'user-5',
+      conversationId: 'c2c:user-5',
+      scene: 'c2c',
+      targetId: 'user-5',
+      runId: 'run-5',
+      format: 'docx',
+      deliver: true,
+      spec: { title: 'Final lease', blocks: [{ type: 'paragraph', text: 'Do not remain stuck' }] },
+    })
+
+    const start = Date.now()
+    const first = await claimArtifactJob(database, start)
+    if (!first) throw new Error('expected first claim')
+    await failArtifactJob(database, first, 'attempt one failed')
+
+    const second = await claimArtifactJob(database, start + 10_001)
+    if (!second) throw new Error('expected second claim')
+    await failArtifactJob(database, second, 'attempt two failed')
+
+    const third = await claimArtifactJob(database, start + 30_002)
+    if (!third) throw new Error('expected third claim')
+    expect(third.attempts).toBe(3)
+
+    // Simulate Worker termination: no failArtifactJob call, only lease expiry.
+    expect(await claimArtifactJob(database, start + 150_003)).toBeNull()
+    const row = await database.first<{ status: string; attempts: number; lease_until: number | null; error_message: string }>(
+      'SELECT status, attempts, lease_until, error_message FROM {artifact_async_jobs} WHERE id=?',
+      id,
+    )
+    expect(row?.status).toBe('failed')
+    expect(row?.attempts).toBe(3)
+    expect(row?.lease_until).toBeNull()
+    expect(row?.error_message).toBe('attempt two failed')
+  })
+
   it('requeues retryable failures and preserves attempt count', async () => {
     const database = db()
     await enqueueArtifactJob(database, {
