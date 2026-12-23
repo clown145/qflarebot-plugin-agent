@@ -11,6 +11,7 @@ export interface ArtifactAsyncJobInput {
   format: ArtifactFormat
   spec: ArtifactCreateSpecByFormat[ArtifactFormat]
   caption?: string
+  deliver: boolean
 }
 
 export interface ArtifactAsyncJob {
@@ -24,6 +25,7 @@ export interface ArtifactAsyncJob {
   filename: string | null
   spec_json: string
   caption: string | null
+  deliver: number
   status: 'pending' | 'processing' | 'succeeded' | 'failed'
   attempts: number
   artifact_id: string | null
@@ -47,10 +49,10 @@ export async function enqueueArtifactJob(db: PluginDB, input: ArtifactAsyncJobIn
   const now = Date.now()
   await db.run(
     `INSERT INTO {artifact_async_jobs}
-      (id,user_id,user_conversation,scene,target_id,run_id,format,filename,spec_json,caption,status,attempts,artifact_id,error_message,created_at,updated_at,next_attempt_at,lease_until)
-     VALUES (?,?,?,?,?,?,?,?,?,?,'pending',0,NULL,NULL,?,?,?,NULL)`,
+      (id,user_id,user_conversation,scene,target_id,run_id,format,filename,spec_json,caption,deliver,status,attempts,artifact_id,error_message,created_at,updated_at,next_attempt_at,lease_until)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',0,NULL,NULL,?,?,?,NULL)`,
     id, input.userId, input.conversationId, input.scene, input.targetId, input.runId,
-    input.format, input.filename ?? null, specJson, input.caption ?? null, now, now, now,
+    input.format, input.filename ?? null, specJson, input.caption ?? null, input.deliver ? 1 : 0, now, now, now,
   )
   return id
 }
