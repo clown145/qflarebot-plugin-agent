@@ -145,7 +145,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         name: 'artifact.create',
         title: '创建专业文档（Word / PDF / PPT / Excel）',
         description:
-          '创建 DOCX、PDF、PPTX 或 XLSX 正式文件，自动执行结构与排版质量检查、受控自动修复、R2+D1 版本持久化（保留 7 天），并在 deliver !== false 时自动通过 QQ 发送给用户。',
+          '创建 DOCX、PDF、PPTX 或 XLSX 正式文件。生产环境先返回持久化任务 ID，由后台队列执行生成、结构与排版质检、受控自动修复、R2+D1 版本持久化（保留 7 天），并在 deliver !== false 时通过 Xiaoman Delivery Engine 创建安全下载链接并主动发送到原 QQ 会话。',
         inputSchema: {
           type: 'object',
           required: ['format', 'spec'],
