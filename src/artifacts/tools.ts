@@ -205,6 +205,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
               format: formatRaw,
               ...(filename ? { filename } : {}),
               spec,
+              deliver,
               ...(caption ? { caption } : {}),
             })
             return {
