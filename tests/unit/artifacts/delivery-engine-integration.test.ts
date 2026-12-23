@@ -152,7 +152,11 @@ describe('Xiaoman Delivery Engine V1.0 <-> Artifact Engine & QQ Bot E2E 交付�
       expect(r2Res.status).toBe(200)
       const downloaded = new Uint8Array(await r2Res.arrayBuffer())
       expect(downloaded.byteLength).toBe(item.artifact.fileSize)
-      expect(Buffer.from(downloaded).equals(Buffer.from(item.result.bytes))).toBe(true)
+      const original = await engine.service.loadOwnedBinary(
+        { userId: actorC2C.userId },
+        item.artifact.id,
+      )
+      expect(Buffer.from(downloaded).equals(Buffer.from(original.bytes))).toBe(true)
     }
 
     expect(sentQQMessages).toHaveLength(4)
