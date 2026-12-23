@@ -66,6 +66,14 @@
       "description": "列出所有可用命令"
     },
     {
+      "name": "file",
+      "aliases": [
+        "文件"
+      ],
+      "description": "文件中心：创建、编辑、转换、交付及查询文件任务",
+      "usage": "/file [create|edit|convert|export|list|status] [任务描述或 Job ID]"
+    },
+    {
       "name": "schedule",
       "description": "查看本会话的定时任务",
       "usage": "/schedule [cancel <id>]"
