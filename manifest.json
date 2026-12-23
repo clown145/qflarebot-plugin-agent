@@ -16,15 +16,6 @@
   "conflicts": [],
   "commands": [
     {
-      "name": "admin",
-      "aliases": [
-        "管理",
-        "师尊管理"
-      ],
-      "description": "师尊专属全局管理入口（仅 Bot Admin 私聊）",
-      "usage": "/admin [memory|persona|tasks|tools]"
-    },
-    {
       "name": "ask",
       "description": "问 Agent 一个问题",
       "usage": "/ask <问题>"
