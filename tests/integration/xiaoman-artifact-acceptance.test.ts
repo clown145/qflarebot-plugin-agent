@@ -12,6 +12,7 @@ import { QQBotClient } from '@qqbot/api'
 import { buildSession, dispatch } from '@qqbot/runtime/testing'
 import { describe, expect, it, vi } from 'vitest'
 import { base64ToUint8 } from '../../src/artifacts/binary.js'
+import { processOneArtifactAsyncJob } from '../../src/agent/run.js'
 import {
   DocxProvider,
   FORMAL_ARTIFACT_RETENTION_MS,
@@ -257,6 +258,12 @@ async function createQqAcceptanceApp(
       commandPrefixes: ['/'],
     })
     expect(report.errors).toEqual([])
+    // Artifact creation is deliberately queued outside the LLM request window.
+    // Drive the same persistent worker used by cron so this test covers generation + QQ delivery.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const processed = await processOneArtifactAsyncJob(h.ctx)
+      if (!processed) break
+    }
     return report
   }
 
