@@ -1517,6 +1517,12 @@ export async function processOneArtifactAsyncJob(
       })
     }
 
+    if (!job.deliver) {
+      await completeArtifactJob(ctx.db, job.id)
+      ctx.logger.info('异步文件生成完成（按请求不发送 QQ）', { jobId: job.id, artifactId })
+      return true
+    }
+
     const delivered = await engine.delivery.deliver({
       actor,
       artifactId,
