@@ -575,6 +575,7 @@ export const SCHEMA_STATEMENTS = [
      filename TEXT,
      spec_json TEXT NOT NULL,
      caption TEXT,
+     deliver INTEGER NOT NULL DEFAULT 1,
      status TEXT NOT NULL DEFAULT 'pending',
      attempts INTEGER NOT NULL DEFAULT 0,
      artifact_id TEXT,
