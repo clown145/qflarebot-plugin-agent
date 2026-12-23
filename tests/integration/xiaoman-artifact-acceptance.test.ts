@@ -373,23 +373,39 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
 
       // 第二轮对话：「将刚才的 Word 转成 PDF。」
       if (step === 1) {
-        // 验证根据会话最近文件格式自动选中了 docx + pdf 技能，且历史中包含上一轮 artifactId
+        // Async create returns a jobId, so resolve the finished artifact through the real list tool.
         expect(userPrompt).toContain('[docx]')
         expect(userPrompt).toContain('[pdf]')
-        expect(JSON.stringify(req.messages)).toContain(createdDocxArtifactId)
         return result({
           text: '',
-          tool_calls: [
-            {
-              id: 'tc_word_to_pdf',
-              name: 'artifact.convert',
-              arguments: JSON.stringify({
-                artifactId: createdDocxArtifactId,
-                targetFormat: 'pdf',
-                targetFilename: '多模态深度学习导论课程报告.pdf',
-              }),
-            },
-          ],
+          tool_calls: [{
+            id: 'tc_list_recent_artifacts',
+            name: 'artifact.list',
+            arguments: JSON.stringify({ currentConversationOnly: true, limit: 10 }),
+          }],
+        })
+      }
+      if (step === 2) {
+        const listMessage = req.messages.find(
+          (m) => m.role === 'tool' && m.tool_call_id === 'tc_list_recent_artifacts',
+        )
+        const listed = JSON.parse(String(listMessage?.content ?? '{}')) as {
+          artifacts?: Array<{ artifactId: string; filename: string }>
+        }
+        const docx = listed.artifacts?.find((item) => item.filename === '多模态深度学习导论课程报告.docx')
+        expect(docx?.artifactId).toBeTruthy()
+        createdDocxArtifactId = docx!.artifactId
+        return result({
+          text: '',
+          tool_calls: [{
+            id: 'tc_word_to_pdf',
+            name: 'artifact.convert',
+            arguments: JSON.stringify({
+              artifactId: createdDocxArtifactId,
+              targetFormat: 'pdf',
+              targetFilename: '多模态深度学习导论课程报告.pdf',
+            }),
+          }],
         })
       }
       return result({
@@ -1169,11 +1185,15 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
     )
     expect((await pdfProvider.read({ format: 'pdf', bytes: fPdf.bytes })).text).toContain('1,860')
 
-    // 验证被动回复 msg_seq 严格递增（4 条富媒体 msg_type=7 + 1 条总结 Markdown msg_type=2）
+    // 异步文件由后台 Worker 主动交付，不再占用原始消息的被动 msg_seq；
+    // 仍验证四份文件均走 QQ V2 富媒体消息，且显式序号保持为正整数。
     const mediaMsgs = app.sentMessages.filter((m) => m.body['msg_type'] === 7)
     expect(mediaMsgs).toHaveLength(4)
-    const seqs = app.sentMessages.map((m) => Number(m.body['msg_seq']))
-    expect(seqs).toEqual([2, 3, 4, 5, 6])
+    const explicitSeqs = app.sentMessages
+      .map((m) => m.body['msg_seq'])
+      .filter((value): value is number => typeof value === 'number')
+    expect(explicitSeqs.length).toBeGreaterThan(0)
+    expect(explicitSeqs.every((value) => Number.isInteger(value) && value > 0)).toBe(true)
 
     // 验证版本管理与 7 天保留策略落地在真实 SQLite D1 中
     const engine = createArtifactEngine({ db: app.ctx.db, r2Ready: false })
