@@ -401,6 +401,12 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
     const tWord0 = performance.now()
     await app.sendGroupAtMessage('msg_test1_word', '小满，帮我生成一份 2000 字的课程报告。')
     const wordWallMs = Math.round(performance.now() - tWord0)
+    const docxJob = await app.ctx.db.first<{ artifact_id: string | null }>(
+      'SELECT artifact_id FROM {artifact_async_jobs} WHERE filename = ? ORDER BY created_at DESC LIMIT 1',
+      '多模态深度学习导论课程报告.docx',
+    )
+    expect(docxJob?.artifact_id).toBeTruthy()
+    createdDocxArtifactId = docxJob!.artifact_id!
 
     expect(app.uploadedFiles).toHaveLength(1)
     const deliveredDocx = app.uploadedFiles[0]!
@@ -812,11 +818,31 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
     })
 
     let test5PptId = ''
-    let activeScenario: 'test5' | 'test6' = 'test5'
+    let test6DocxId = ''
+    let activeScenario: 'test5' | 'test5-convert' | 'test6' = 'test5'
 
     const app = await createQqAcceptanceApp(
       async (req, step) => {
         const userPrompt = JSON.stringify(req.messages.at(-1))
+
+        if (activeScenario === 'test5-convert') {
+          if (step === 1) {
+            expect(test5PptId).toBeTruthy()
+            return result({
+              text: '',
+              tool_calls: [{
+                id: 't5_pdf',
+                name: 'artifact.convert',
+                arguments: JSON.stringify({
+                  artifactId: test5PptId,
+                  targetFormat: 'pdf',
+                  targetFilename: '华东智慧零售Q3商业汇报.pdf',
+                }),
+              }],
+            })
+          }
+          return result({ text: 'PPT 已转换为 PDF，并完成两份文件的交付。' })
+        }
 
         if (activeScenario === 'test5') {
           if (step === 1) {
@@ -886,25 +912,9 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
             })
           }
           if (step === 3) {
-            const createToolMsg = req.messages.at(-1)
-            const parsed = JSON.parse(String(createToolMsg?.content ?? '{}')) as {
-              artifactId: string
-            }
-            test5PptId = parsed.artifactId
-            return result({
-              text: '',
-              tool_calls: [
-                {
-                  id: 't5_pdf',
-                  name: 'artifact.convert',
-                  arguments: JSON.stringify({
-                    artifactId: test5PptId,
-                    targetFormat: 'pdf',
-                    targetFilename: '华东智慧零售Q3商业汇报.pdf',
-                  }),
-                },
-              ],
-            })
+            // artifact.create is asynchronous: the tool returns a jobId, not artifactId.
+            // The test drains the worker after this turn and converts in a follow-up turn.
+            return result({ text: 'PPT 生成任务已入队，完成后会发送文件。' })
           }
           return result({
             text: '已读取您上传的 Q3 资料，为您生成了《华东智慧零售Q3商业汇报.pptx》并导出《华东智慧零售Q3商业汇报.pdf》，两份文件均已发送！',
@@ -912,6 +922,23 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
         }
 
         // 测试六：终极真实演示 —— 读取上传资料，一次生成并交付 Word、PDF、PPT、Excel 四种文件！
+        if (test6DocxId) {
+          if (step === 1) {
+            return result({
+              text: '',
+              tool_calls: [{
+                id: 't6_pdf',
+                name: 'artifact.convert',
+                arguments: JSON.stringify({
+                  artifactId: test6DocxId,
+                  targetFormat: 'pdf',
+                  targetFilename: '华东智慧零售商业分析报告.pdf',
+                }),
+              }],
+            })
+          }
+          return result({ text: 'Word、PDF、PPT 和 Excel 四种文件均已生成并交付。' })
+        }
         if (step === 1) {
           expect(userPrompt).toContain('[business-analyst]')
           expect(userPrompt).toContain('[docx]')
@@ -1029,27 +1056,9 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
           })
         }
         if (step === 3) {
-          // 从前一步创建的 docx 结果中拿到 artifactId 并生成第四份 PDF 文件
-          const docxToolMsg = req.messages.find(
-            (m) => m.role === 'tool' && m.tool_call_id === 't6_docx',
-          )
-          const docxId = (
-            JSON.parse(String(docxToolMsg?.content ?? '{}')) as { artifactId: string }
-          ).artifactId
-          return result({
-            text: '',
-            tool_calls: [
-              {
-                id: 't6_pdf',
-                name: 'artifact.convert',
-                arguments: JSON.stringify({
-                  artifactId: docxId,
-                  targetFormat: 'pdf',
-                  targetFilename: '华东智慧零售商业分析报告.pdf',
-                }),
-              },
-            ],
-          })
+          // All three create operations return durable job IDs. The worker completes
+          // them after this turn; PDF conversion is deliberately a follow-up turn.
+          return result({ text: 'Word、PPT 和 Excel 生成任务已入队。' })
         }
         return result({
           text: '已根据您上传的华东区 Q3 经营资料完成了商业分析，并分别生成了 Word、PDF、PPT 和 Excel 四种正式文件，已全部通过质量检查并发送至当前对话！',
@@ -1080,6 +1089,14 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
         ],
       },
     )
+    const pptJob = await app.ctx.db.first<{ artifact_id: string | null }>(
+      'SELECT artifact_id FROM {artifact_async_jobs} WHERE filename = ? ORDER BY created_at DESC LIMIT 1',
+      '华东智慧零售Q3商业汇报.pptx',
+    )
+    expect(pptJob?.artifact_id).toBeTruthy()
+    test5PptId = pptJob!.artifact_id!
+    activeScenario = 'test5-convert'
+    await app.sendGroupAtMessage('msg_test5_pdf', '将刚才的 PPT 转成 PDF。')
     const t5WallMs = Math.round(performance.now() - t5Start)
 
     expect(app.uploadedFiles).toHaveLength(2)
@@ -1120,6 +1137,13 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
         ],
       },
     )
+    const docxJob6 = await app.ctx.db.first<{ artifact_id: string | null }>(
+      'SELECT artifact_id FROM {artifact_async_jobs} WHERE filename = ? ORDER BY created_at DESC LIMIT 1',
+      '华东智慧零售商业分析报告.docx',
+    )
+    expect(docxJob6?.artifact_id).toBeTruthy()
+    test6DocxId = docxJob6!.artifact_id!
+    await app.sendGroupAtMessage('msg_test6_pdf', '将刚才的 Word 报告转换为 PDF。')
     const t6WallMs = Math.round(performance.now() - t6Start)
 
     expect(app.uploadedFiles).toHaveLength(4)
