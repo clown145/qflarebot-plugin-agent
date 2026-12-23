@@ -110,7 +110,7 @@ describe('artifact async job queue', () => {
     expect(third.attempts).toBe(3)
 
     // Simulate Worker termination: no failArtifactJob call, only lease expiry.
-    expect(await claimArtifactJob(database, Date.now() + 120_001)).toBeNull()
+    expect(await claimArtifactJob(database, Date.now() + 150_001)).toBeNull()
     const row = await database.first<{ status: string; attempts: number; lease_until: number | null; error_message: string }>(
       'SELECT status, attempts, lease_until, error_message FROM {artifact_async_jobs} WHERE id=?',
       id,
