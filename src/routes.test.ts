@@ -75,7 +75,7 @@ describe('overview 契约', () => {
     expect(route?.auth).toBe('admin')
   })
 
-  it('工具栏与技能路由都存在且是 admin', () => {
+  it('工具栏、技能、长期记忆与 MCP 服务路由都存在且是 admin', () => {
     for (const [method, path] of [
       ['GET', '/api/tools'],
       ['POST', '/api/tools'],
@@ -83,6 +83,18 @@ describe('overview 契约', () => {
       ['GET', '/api/skills/:id'],
       ['POST', '/api/skills'],
       ['DELETE', '/api/skills/:id'],
+      ['GET', '/api/memories'],
+      ['POST', '/api/memories'],
+      ['POST', '/api/memories/settings'],
+      ['POST', '/api/memories/reindex'],
+      ['POST', '/api/memories/:id/status'],
+      ['DELETE', '/api/memories/:id'],
+      ['GET', '/api/mcp'],
+      ['POST', '/api/mcp/servers'],
+      ['POST', '/api/mcp/servers/:id/toggle'],
+      ['POST', '/api/mcp/servers/:id/test'],
+      ['DELETE', '/api/mcp/servers/:id'],
+      ['POST', '/api/mcp/tools/:id'],
     ] as const) {
       const route = findRoute(method, path)
       expect(route, `${method} ${path}`).toBeDefined()

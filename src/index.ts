@@ -29,7 +29,7 @@ import { configSchema, defaultConfig } from './config/index.js'
 import { Agent } from './do/agent-object.js'
 import type { InboundMessage } from './types.js'
 import type { LLMService } from './llm/contract.js'
-import { dayKey, executeRun, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
+import { dayKey, ensureArtifactEngineReady, executeRun, hasR2, processOneArtifactAsyncJob, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
 import { coreTools } from './agent/plugin-tool-adapter.js'
 import { conversationKey, isTextMessage, toInboundMessage } from './agent/inbound.js'
 import { decideWake } from './agent/wake.js'
@@ -66,6 +66,9 @@ import {
 } from './plugin-tools.js'
 import type { AgentService } from './agent-service.js'
 import { getSkill, listSkills } from './skills/store.js'
+import { SkillRegistry } from './skills/index.js'
+import { createMemoryEngineFromContext } from './memory/engine.js'
+import { MCPConfigStore } from './mcp/config-store.js'
 
 export { Agent }
 
@@ -338,6 +341,7 @@ export default definePlugin<AgentConfig>({
           '/schedule [cancel <id>] — 查看/取消定时任务',
           '/persona [名字|off] — 查看/切换人格（群管理员）',
           '/status — 查看模型与工具状态',
+          '/file [create|edit|convert|export|list|status] — 文件中心',
           '/help — 就是这张清单',
         ]
         if (hasSkills) {
@@ -345,6 +349,85 @@ export default definePlugin<AgentConfig>({
         }
         lines.push('', '中文别名也认：/停、/帮助、/用量、/新对话、/菜单。')
         return lines.join('\n')
+      },
+    },
+
+    file: {
+      aliases: ['文件'],
+      description: '文件中心：创建、编辑、转换、交付及查询文件任务',
+      usage: '/file [create|edit|convert|export|list|status] [任务描述或 Job ID]',
+      async handler({ session, ctx, argText }) {
+        const [action = '', ...rest] = argText.trim().split(/\\s+/)
+        const detail = rest.join(' ').trim()
+        const conversation = conversationKey(session, (await resolveConfig(ctx)).isolate_sessions)
+
+        if (!action || action === 'help') {
+          return [
+            '文件中心：',
+            '/file create <需求> — 创建并交付文件',
+            '/file edit <需求> — 编辑已有文件',
+            '/file convert <需求> — 转换文件格式',
+            '/file export <需求> — 交付已有文件',
+            '/file list — 查看本会话最近文件任务',
+            '/file status <Job ID> — 查看任务状态',
+            '也可以直接用自然语言要求小满处理文件。',
+          ].join('\\n')
+        }
+
+        if (action === 'list') {
+          const rows = await ctx.db.all<{
+            id: string; format: string; status: string; filename: string | null; updated_at: number
+          }>(
+            `SELECT id, format, status, filename, updated_at
+             FROM {artifact_async_jobs}
+             WHERE user_conversation = ?
+             ORDER BY created_at DESC LIMIT 10`,
+            conversation,
+          )
+          if (!rows.length) return '本会话暂时没有文件任务。'
+          return ['最近文件任务：', ...rows.map(row =>
+            `- ${row.id} | ${row.format.toUpperCase()} | ${row.status} | ${row.filename ?? '未命名'}`,
+          )].join('\\n')
+        }
+
+        if (action === 'status') {
+          if (!detail) return '用法：/file status <Job ID>'
+          const row = await ctx.db.first<{
+            id: string; format: string; status: string; filename: string | null;
+            error_message: string | null; artifact_id: string | null; updated_at: number
+          }>(
+            `SELECT id, format, status, filename, error_message, artifact_id, updated_at
+             FROM {artifact_async_jobs}
+             WHERE id = ? AND user_conversation = ? LIMIT 1`,
+            detail,
+            conversation,
+          )
+          if (!row) return '没有找到该任务，或任务不属于当前会话。'
+          return [
+            `任务：${row.id}`,
+            `格式：${row.format.toUpperCase()}`,
+            `状态：${row.status}`,
+            `文件：${row.filename ?? '生成中'}`,
+            ...(row.artifact_id ? [`Artifact ID：${row.artifact_id}`] : []),
+            ...(row.error_message ? [`错误：${row.error_message}`] : []),
+          ].join('\\n')
+        }
+
+        const operations: Record<string, string> = {
+          create: '创建文件',
+          edit: '编辑文件',
+          convert: '转换文件格式',
+          export: '交付文件',
+        }
+        const operation = operations[action]
+        if (!operation) return '未知操作。使用 /file help 查看文件中心命令。'
+        if (!detail) return `用法：/file ${action} <具体需求>`
+        await handleMessage(
+          session,
+          ctx,
+          `请通过文件引擎${operation}，按以下要求处理：\\n${detail}\\n请使用异步文件任务流程；只有在任务真实完成并成功交付后，才能报告成功。`,
+        )
+        return undefined
       },
     },
 
@@ -450,6 +533,8 @@ export default definePlugin<AgentConfig>({
               ? `可用别名：${models.join('、')}`
               : `别名列表读取失败${error ? `：${error}` : ''}`,
           `工具调用：${cfg.enable_tools ? '开' : '关'}`,
+          `长期记忆：${cfg.enable_memory ? '开' : '关'}`,
+          `MCP 网关：${cfg.enable_mcp ? '开' : '关'}`,
           `步数上限：${cfg.max_model_steps}`,
         ]
         return lines.join('\n')
@@ -474,9 +559,12 @@ export default definePlugin<AgentConfig>({
         }
         const arg = argText.trim()
 
-        // 不带参数：列目录（与注入给模型的目录同源）
+        // 不带参数：列目录（同时展示内置 Agent Skills 与管理页自定义技能）
         if (!arg) {
-          const skills = await listSkills(ctx.db).catch(() => [])
+          const registry = new SkillRegistry({ db: ctx.db })
+          const skills = await registry
+            .listMetadata({ includeDisabled: false })
+            .catch(async () => listSkills(ctx.db).catch(() => []))
           if (skills.length === 0) return '还没有配置任何技能。可以在插件页面里添加。'
           return [
             '可用技能：',
@@ -490,14 +578,19 @@ export default definePlugin<AgentConfig>({
         const [id, ...rest] = arg.split(/\s+/)
         const task = rest.join(' ').trim()
         try {
-          const skill = await getSkill(ctx.db, id ?? '')
-          if (!skill) return `没有找到技能「${id}」。`
+          const registry = new SkillRegistry({ db: ctx.db })
+          const doc = await registry.readSkillDocument(id ?? '').catch(() => null)
+          const fallback = !doc ? await getSkill(ctx.db, id ?? '').catch(() => null) : null
+          const resolvedName = doc?.metadata.name ?? fallback?.metadata.name
+          const resolvedDesc = doc?.metadata.description ?? fallback?.metadata.description
+          const resolvedId = doc?.id ?? fallback?.id
+          if (!resolvedId) return `没有找到技能「${id}」。`
           if (!task) {
             return [
-              `技能：${skill.metadata.name}（${skill.id}）`,
-              skill.metadata.description,
+              `技能：${resolvedName}（${resolvedId}）`,
+              resolvedDesc ?? '',
               '',
-              '用它：/skill ' + skill.id + ' <你的任务>',
+              '用它：/skill ' + resolvedId + ' <你的任务>',
             ].join('\n')
           }
           // 命令由框架消费后不会再分发给聊天事件；带任务时直接进入同一条入站路径，保留引用和附件。
@@ -554,8 +647,16 @@ export default definePlugin<AgentConfig>({
             ctx.logger.warn('迁移旧版会话恢复索引失败', { error: String(error) })
           }
           await maybePruneAudit(ctx, now, cfg)
+          await maybePruneMcpRecords(ctx)
+          await maybePruneArtifacts(ctx, now)
         }
         await serviceConversationObjects(ctx, startedAt)
+        if (cfg.enable_artifacts && Date.now() - startedAt < CRON_BUDGET_MS - 8_000) {
+          await processOneArtifactAsyncJob(ctx).catch((error: unknown) => {
+            ctx.logger.error('异步文件任务调度失败', { error: String(error) })
+          })
+        }
+        await maybeFlushMemoryQueue(ctx, startedAt, cfg)
       },
     },
   },
@@ -1016,6 +1117,56 @@ async function maybePruneAudit(
 
   const removed = await pruneToolAudit(ctx.db, now - AUDIT_RETENTION_MS)
   if (removed > 0) ctx.logger.info('清理过期审计', { removed })
+}
+
+/** 清理过期的 MCP 调用日志与幂等记录（默认保留 7 天） */
+async function maybePruneMcpRecords(ctx: PluginContext<AgentConfig>): Promise<void> {
+  try {
+    const store = new MCPConfigStore(ctx.db)
+    await store.pruneOldRecords(AUDIT_RETENTION_MS)
+  } catch (error) {
+    ctx.logger.debug('清理过期 MCP 日志跳过', { error: String(error) })
+  }
+}
+
+/**
+ * 清理过期的受管正式交付文件（自 `created_at` 起保留 7 天）与临时/转换中间文件（保留 24 小时）。
+ */
+async function maybePruneArtifacts(ctx: PluginContext<AgentConfig>, now: number): Promise<void> {
+  try {
+    const r2Ok = await hasR2(ctx)
+    const engine = await ensureArtifactEngineReady(ctx, r2Ok, ctx.logger)
+    const pruned = await engine.service.pruneLifecycle(now)
+    if (pruned.expiredArtifacts > 0 || pruned.tempObjects > 0) {
+      ctx.logger.info('清理过期 Artifact 文件与临时对象', pruned)
+    }
+  } catch (error) {
+    ctx.logger.debug('清理过期 Artifact 文件跳过', { error: String(error) })
+  }
+}
+
+/** 在 cron 剩余预算内低频消费长期记忆异步提取队列，避免每条普通消息都调用模型 */
+async function maybeFlushMemoryQueue(
+  ctx: PluginContext<AgentConfig>,
+  startedAt: number,
+  config: AgentConfig,
+): Promise<void> {
+  if (!config.enable_memory) return
+  const deadline = startedAt + CRON_BUDGET_MS
+  if (Date.now() + 10_000 >= deadline) return
+  const llm = tryLLM(ctx)
+  if (!llm) return
+  try {
+    const engine = await createMemoryEngineFromContext(ctx)
+    await engine.flushExtractionQueue({
+      llm,
+      model: config.model,
+      deadline,
+      limit: 2,
+    })
+  } catch (error) {
+    ctx.logger.warn('长期记忆异步提取队列处理失败', { error: String(error) })
+  }
 }
 
 // ---------------------------------------------------------------- 工具函数

@@ -22,8 +22,11 @@ function showSkeleton() {
   $('personaList').innerHTML = skeletonHtml(3)
   $('toolList').innerHTML = skeletonHtml(3)
   $('skillList').innerHTML = skeletonHtml(2)
-  for (const id of ['convRows', 'scheduleRows', 'auditRows', 'stats']) {
-    $(id).innerHTML = '<tr><td colspan="4">' + skeletonHtml(2) + '</td></tr>'
+  $('memoryList').innerHTML = skeletonHtml(3)
+  $('mcpServerList').innerHTML = skeletonHtml(2)
+  $('mcpToolList').innerHTML = skeletonHtml(2)
+  for (const id of ['convRows', 'scheduleRows', 'auditRows', 'stats', 'profileRows', 'mcpLogRows']) {
+    $(id).innerHTML = '<tr><td colspan="5">' + skeletonHtml(2) + '</td></tr>'
   }
   notifyResize()
 }
@@ -44,13 +47,15 @@ async function load(resetKeys = []) {
     renderConfig(keepPrompt)
     renderTools()
     renderSkills()
+    renderMemory()
+    renderMcp()
     renderData()
     updateSaveStatus()
     return true
   } catch (e) {
     notify('数据加载失败：' + e.message, 'error')
     reloadFailed = true
-    if (!loaded) for (const id of ['personaList', 'toolList', 'skillList']) {
+    if (!loaded) for (const id of ['personaList', 'toolList', 'skillList', 'memoryList', 'mcpServerList', 'mcpToolList']) {
       $(id).innerHTML =
         '<div class="empty"><p class="empty-title">加载失败</p><p class="empty-desc">' +
         esc(e.message) +
@@ -344,6 +349,28 @@ function bindEvents() {
 
   $('addSkill').addEventListener('click', () => void openSkillEditor())
   $('resetAll').addEventListener('click', () => void resetAll())
+
+  // 长期记忆面板事件
+  $('memRefreshBtn').addEventListener('click', () => void refreshMemories())
+  $('memReindexBtn').addEventListener('click', () => void reindexMemoryVectors())
+  $('addMemoryBtn').addEventListener('click', () => void openMemoryEditor())
+  $('memQueryBtn').addEventListener('click', () => void refreshMemories())
+  $('memFilterSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') void refreshMemories() })
+  $('memFilterUser').addEventListener('keydown', (e) => { if (e.key === 'Enter') void refreshMemories() })
+  $('memFilterScopeId').addEventListener('keydown', (e) => { if (e.key === 'Enter') void refreshMemories() })
+  $('memFilterScopeType').addEventListener('change', () => void refreshMemories())
+  $('memFilterType').addEventListener('change', () => void refreshMemories())
+  $('memFilterStatus').addEventListener('change', () => void refreshMemories())
+  for (const id of ['memPolicyEnabled', 'memPolicyAutoExtract', 'memPolicyExtractGroup']) {
+    $(id).addEventListener('click', () => setSwitch($(id), !switchOn($(id))))
+  }
+  $('saveMemorySettingsBtn').addEventListener('click', () => void saveMemoryPolicySettings())
+
+  // MCP 服务面板事件
+  $('refreshMcpBtn').addEventListener('click', () => void refreshMcp())
+  $('addMcpServerBtn').addEventListener('click', () => void openMcpServerModal())
+  $('mcpToolServerFilter').addEventListener('change', renderMcp)
+  $('mcpToolSearch').addEventListener('input', renderMcp)
 
   // 宿主切主题时跟着变
   bridge?.onTheme?.((theme) => {

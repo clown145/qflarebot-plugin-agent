@@ -35,6 +35,8 @@ import { SCRIPT_INPUTS } from './script-inputs.js'
 import { VIEW_PERSONA } from './view-persona.js'
 import { VIEW_TOOLS } from './view-tools.js'
 import { VIEW_SKILLS } from './view-skills.js'
+import { VIEW_MEMORY } from './view-memory.js'
+import { VIEW_MCP } from './view-mcp.js'
 import { VIEW_DATA } from './view-data.js'
 import { SCRIPT_BOOT } from './boot.js'
 
@@ -45,6 +47,8 @@ export const PAGE_SCRIPT = [
   VIEW_PERSONA,
   VIEW_TOOLS,
   VIEW_SKILLS,
+  VIEW_MEMORY,
+  VIEW_MCP,
   VIEW_DATA,
   SCRIPT_BOOT,
 ].join('\n\n')

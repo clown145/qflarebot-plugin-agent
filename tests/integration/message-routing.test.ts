@@ -43,7 +43,7 @@ describe('消息收件人与引用通过真实框架分发到 Agent', () => {
       { name: '全体艾特后接聊天', body: { content: '大家好', mentions: [{ scope: 'all', is_you: true }] } },
       { name: '全体标记', body: { content: '<@everyone> 大家好' } },
       { name: '引用全体后仅说收到', body: { ...quotedAll, content: '收到' } },
-      { name: '引用类型没有附带原文', body: { content: '收到', message_type: 103 } },
+      { name: '引用类型没有附带原文', body: { content: '收到', message_type: 103, msg_elements: [{ msg_idx: 'REFIDX_missing' }] } },
       { name: '只有引用 ID', body: { content: '收到', message_reference: { message_id: 'quoted' } } },
       { name: '引用全体后提及其他机器人', body: { ...quotedAll, content: '你好 <@ABC>', mentions: otherBot } },
     ].map(test => ({ ...test, name: `${rawType}：${test.name}`, rawType }))),

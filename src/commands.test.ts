@@ -80,6 +80,35 @@ describe('命令清单', () => {
   })
 })
 
+describe('文件中心命令', () => {
+  it('注册统一 file 命令并展示在帮助中', async () => {
+    const command = plugin.commands?.['file'] as { description?: string; usage?: string } | undefined
+    expect(command).toBeTruthy()
+    expect(command?.usage).toContain('/file')
+    const help = plugin.commands?.['help']
+    const output = String(await (help as { handler: (a: unknown) => Promise<unknown> }).handler({
+      ctx: {
+        db: { async all() { return [] } },
+        kv: { get: async () => null, getJSON: async () => null, put: async () => undefined },
+        config: plugin.defaultConfig,
+        logger: { debug() {}, info() {}, warn() {}, error() {} },
+        service: () => { throw new Error('no llm') },
+      },
+      session: {},
+      argText: '',
+    }))
+    expect(output).toContain('/file')
+  })
+
+  it('文件中心只提供统一入口，不额外注册每个 artifact 工具为 QQ 命令', () => {
+    const registered = registeredCommands()
+    expect(registered).toContain('file')
+    for (const name of ['artifact.create', 'artifact.edit', 'artifact.export']) {
+      expect(registered).not.toContain(name)
+    }
+  })
+})
+
 describe('命令的权限门槛', () => {
   it('破坏性命令都要求群管理员', () => {
     // 清空记忆是不可逆的：群里任何人能做就会出事

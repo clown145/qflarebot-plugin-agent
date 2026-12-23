@@ -465,6 +465,36 @@ export const PAGE_CSS = `
   .save-status-row { display: flex; align-items: center; gap: var(--qb-space-2); margin-top: var(--qb-space-2); font-size: var(--qb-text-sm); color: var(--qb-fg-muted); }
   .permission-field { padding: var(--qb-space-3); border: 1px solid var(--qb-border); border-radius: var(--qb-radius); }
   .permission-field > select { width: 100%; }
+  .stat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+    gap: var(--qb-space-3);
+    margin-bottom: var(--qb-space-3);
+  }
+  .stat-tile {
+    padding: var(--qb-space-3);
+    border: 1px solid var(--qb-border);
+    border-radius: var(--qb-radius);
+    background: var(--qb-surface-muted);
+  }
+  .stat-label { font-size: var(--qb-text-xs); color: var(--qb-fg-muted); }
+  .stat-value {
+    margin-top: var(--qb-space-1);
+    font-size: var(--qb-text-xl);
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+  }
+  .stat-sub {
+    margin-top: 2px;
+    font-size: var(--qb-text-xs);
+    color: var(--qb-fg-muted);
+  }
+  .filter-bar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+    gap: var(--qb-space-2);
+    margin-bottom: var(--qb-space-3);
+  }
   @media (max-width: 767px), (pointer: coarse) {
     .qb-btn, .seg-btn, .qb-input, .chip button { min-height: 44px; }
     .chip button { min-width: 44px; }

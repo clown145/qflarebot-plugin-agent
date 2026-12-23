@@ -38,10 +38,42 @@ import { bumpDailyStats, getToolSettings, recordToolAudit } from '../store/d1.js
 import { getPersonaBinding, resolvePersona } from '../persona.js'
 import { resolveConfig } from '../effective-config.js'
 import { BLOCKED_REPLY, checkContent, parseKeywords } from './safety.js'
-import { getSkill, listSkills, type LoadedSkill, type SkillCatalogItem } from '../skills/store.js'
+import { getSkill, listSkills, type LoadedSkill } from '../skills/store.js'
 import { parseSkillCommand } from '../skills/context.js'
+import {
+  SkillLoader,
+  SkillRegistry,
+  SkillSelector,
+  createSkillTools,
+  type SkillActor,
+  type SkillDiscoveryMetadata,
+  type SkillDocument,
+  type SkillRuntimeSessionState,
+} from '../skills/index.js'
+import {
+  XiaomanDeliveryClient,
+  applyArtifactMigrations,
+  createArtifactEngine,
+  createArtifactTools,
+  type ArtifactConverterConfig,
+  type ArtifactEngineBundle,
+  type ArtifactFormat,
+  type DeliveryMode,
+} from '../artifacts/index.js'
 import { buildFragmentBlock, listActiveFragments } from '../prompt-fragments.js'
 import { loadFrameworkTools } from './plugin-tool-adapter.js'
+import { createMemoryEngineFromContext, type MemoryEngine } from '../memory/engine.js'
+import { createMemoryTools } from '../memory/tools.js'
+import type { MemoryActor } from '../memory/types.js'
+import { createMCPGateway, type MCPGateway } from '../mcp/index.js'
+import {
+  claimArtifactJob,
+  completeArtifactJob,
+  enqueueArtifactJob,
+  failArtifactJob,
+  parseArtifactJobSpec,
+  setArtifactJobArtifact,
+} from '../artifacts/async-jobs.js'
 
 /** release / retryLater 之后可能返回「队列里下一个已认领的 run」 */
 export interface NextRun {
@@ -184,10 +216,44 @@ async function runLoopOnce(input: {
 
   // R2 探测放在这里（而不是 buildRegistry 里）是因为它是异步的，而 buildRegistry
   // 被设计成同步、好测。探测结果在 isolate 内缓存，正常对话不会多出往返。
-  const r2Ready = config.enable_tools && config.enable_vfs ? await hasR2(ctx) : false
+  const r2Ready =
+    config.enable_tools && (config.enable_vfs || config.enable_artifacts)
+      ? await hasR2(ctx)
+      : false
 
   // 工具栏开关：读取失败时保留内置工具的默认行为，插件工具保持关闭。
   const toolSettings = await getToolSettings(ctx.db).catch(() => undefined)
+
+  let cachedMemoryEngine: Promise<MemoryEngine> | undefined
+  const getMemoryEngine = (): Promise<MemoryEngine> => {
+    cachedMemoryEngine ??= createMemoryEngineFromContext(ctx)
+    return cachedMemoryEngine
+  }
+
+  let cachedArtifactEngine: Promise<ArtifactEngineBundle> | undefined
+  const converterConfig = extractConverterToolConfig(toolSettings?.config ?? {})
+  const deliveryToolConfig = extractDeliveryToolConfig(toolSettings?.config ?? {})
+  const getArtifactEngine = (): Promise<ArtifactEngineBundle> => {
+    cachedArtifactEngine ??= ensureArtifactEngineReady(
+      ctx,
+      r2Ready,
+      logger,
+      converterConfig,
+      undefined,
+      deliveryToolConfig,
+    )
+    return cachedArtifactEngine
+  }
+
+  const skillRegistry = new SkillRegistry(hasQueryableDb(ctx.db) ? { db: ctx.db } : {})
+  const skillLoader = new SkillLoader(skillRegistry)
+  const skillSelector = new SkillSelector()
+  const skillSessionState: SkillRuntimeSessionState = { activeSkillIds: new Set() }
+
+  const mcpGateway =
+    config.enable_tools && config.enable_mcp && hasQueryableDb(ctx.db)
+      ? createMCPGateway({ db: ctx.db, logger })
+      : undefined
 
   // 人格的工具白名单与全局开关**叠加**：先按人格收窄，再减掉全局关掉的。
   //
@@ -198,179 +264,298 @@ async function runLoopOnce(input: {
   // 注意 `allowedTools === undefined` 表示不限（老配置没这个字段），
   // 而 `[]` 表示「什么都不能用」——这两者含义相反，不能糊成一样。
   const disabled = new Set(toolSettings?.disabled ?? [])
-  const registry = await buildRegistry(
-    ctx,
-    config,
-    r2Ready,
-    disabled,
-    persona.allowedTools,
-    toolSettings?.config ?? {},
-    message.toolInvocation ?? null,
-    new Set(toolSettings?.enabled ?? []),
-  )
+  try {
+    const registry = await buildRegistry(
+      ctx,
+      config,
+      r2Ready,
+      disabled,
+      persona.allowedTools,
+      toolSettings?.config ?? {},
+      message.toolInvocation ?? null,
+      new Set(toolSettings?.enabled ?? []),
+      {
+        ...(mcpGateway ? { mcpGateway } : {}),
+        getMemoryEngine,
+        getArtifactEngine,
+        skillRegistry,
+        skillLoader,
+        skillSessionState,
+        ...(persona.allowedSkills !== undefined ? { allowedSkills: persona.allowedSkills } : {}),
+      },
+    )
 
-  // 技能：**渐进披露**。
-  //
-  // 每轮只带目录（≤40 行 `id: 描述`，固定的小开销），
-  // 完整正文只在用户显式 `/skill <id> <任务>` 激活时才注入（用到才付的大开销）。
-  // 读失败同样不该中断对话——技能是增强，不是必需品。
-  let skillCatalog: SkillCatalogItem[] = []
-  let activeSkill: LoadedSkill | undefined
-  let effectiveMessage = message
-  if (!hasCheckpointMessages && config.enable_skills) {
-    skillCatalog = await listSkills(ctx.db).catch(() => [])
-
-    // 人格的可见技能白名单（AstrBot Persona.skills）。
-    // `undefined` = 不限；数组（含空）才过滤 —— 两者含义相反，不能写成 `?? []`。
+    // 技能引擎（Skills Engine V1.0）：**三级渐进式披露 + 自动选择**。
     //
-    // 只过滤目录不够：用户仍可能手动 `/skill <id>` 激活一个被挡掉的技能，
-    // 所以**激活路径也要判**。否则白名单只是「不显示」，不是「不能用」。
-    const visibleSkill = (id: string): boolean =>
-      persona.allowedSkills === undefined || persona.allowedSkills.includes(id)
+    // - Layer 1（Metadata）：`enable_skills` 开启时每轮注入轻量元数据目录（跨轮稳定，不破坏前缀缓存）；
+    // - Layer 2（SKILL.md）：支持用户显式 `/skill <id> <任务>`，以及根据自然语言需求自动选择最小充分技能集合（如 `academic-writer + docx`、`business-analyst + pptx`）；
+    // - Layer 3（Resources）：仅在模型调用 `skills.get` 时按需读取 `references/`、`scripts/`、`assets/`。
+    let skillDiscoveryCatalog: SkillDiscoveryMetadata[] = []
+    let loadedSkills: SkillDocument[] = []
+    let activeSkill: LoadedSkill | undefined
+    let effectiveMessage = message
 
-    if (persona.allowedSkills !== undefined) {
-      skillCatalog = skillCatalog.filter((skill) => visibleSkill(skill.id))
-    }
+    const skillsRuntimeEnabled = config.enable_skills || config.enable_artifacts
+    if (!hasCheckpointMessages && skillsRuntimeEnabled) {
+      const skillActor: SkillActor = {
+        userId: message.userId,
+        role: message.memberRole ?? 'unknown',
+        scene: message.scene,
+        isBotAdmin: (ctx.botAdmins ?? []).includes(message.userId),
+        ...(persona.allowedSkills !== undefined ? { allowedSkills: persona.allowedSkills } : {}),
+      }
 
-    const activated = parseSkillCommand(message.text)
-    if (activated) {
-      if (!visibleSkill(activated.skillId)) {
-        // 明确告知而不是静默当普通消息：用户以为激活了、实际没有，
-        // 后面的回答会完全跑偏，比直接说清楚更糟。
-        logger.warn('技能不在当前人格的可见范围内', {
-          skillId: activated.skillId,
-          persona: persona.name,
-        })
-        effectiveMessage = {
-          ...message,
-          text: `（技能 ${activated.skillId} 在当前人格下不可用）${activated.userText || ''}`.trim(),
-        }
-      } else {
-        const found = await getSkill(ctx.db, activated.skillId).catch(() => null)
-        if (found) {
-          activeSkill = found
-          // `/skill` 这段不该进模型，替换成任务正文。没有正文时给一句兜底，
-          // 否则会发一条空的 user 消息（部分 provider 直接 400）。
+      const visibleSkill = (id: string): boolean =>
+        persona.allowedSkills === undefined || persona.allowedSkills.includes(id)
+
+      const availableSkills = await skillLoader.discoverMetadata(skillActor).catch(() => [])
+      if (config.enable_skills) {
+        skillDiscoveryCatalog = availableSkills
+      }
+
+      const activated = config.enable_skills ? parseSkillCommand(message.text) : undefined
+      if (activated) {
+        if (!visibleSkill(activated.skillId)) {
+          logger.warn('技能不在当前人格的可见范围内', {
+            skillId: activated.skillId,
+            persona: persona.name,
+          })
           effectiveMessage = {
             ...message,
-            text: activated.userText || '请按这个技能说明执行。',
+            text: `（技能 ${activated.skillId} 在当前人格下不可用）${activated.userText || ''}`.trim(),
           }
         } else {
-          logger.warn('技能不存在，按普通消息处理', { skillId: activated.skillId })
+          const loadedDoc = await skillLoader.loadSkill(skillActor, activated.skillId).catch(() => null)
+          if (loadedDoc) {
+            loadedSkills = [loadedDoc]
+            skillSessionState.activeSkillIds.add(loadedDoc.id)
+            effectiveMessage = {
+              ...message,
+              text: activated.userText || '请按这个技能说明执行。',
+            }
+          } else {
+            // 兼容直接写在旧 {skills} 表但未命中内置表的回退读取
+            const found = hasQueryableDb(ctx.db)
+              ? await getSkill(ctx.db, activated.skillId).catch(() => null)
+              : null
+            if (found) {
+              activeSkill = found
+              effectiveMessage = {
+                ...message,
+                text: activated.userText || '请按这个技能说明执行。',
+              }
+            } else {
+              logger.warn('技能不存在，按普通消息处理', { skillId: activated.skillId })
+            }
+          }
+        }
+      } else if (availableSkills.length > 0 && message.text.trim().length > 0) {
+        // 自动识别自然语言任务需求并加载最小充分技能集合（如「把刚才的 Word 转 PDF」自动选 docx + pdf）
+        let recentFormats: ArtifactFormat[] = []
+        if (
+          config.enable_artifacts &&
+          hasQueryableDb(ctx.db) &&
+          message.userId &&
+          message.userId !== 'scheduler'
+        ) {
+          recentFormats = await getArtifactEngine()
+            .then((eng) =>
+              eng.service.list(
+                {
+                  userId: message.userId,
+                  conversationId: message.conversation,
+                  scene: message.scene,
+                  targetId: message.targetId,
+                },
+                { currentConversationOnly: true, limit: 5 },
+              ),
+            )
+            .then((list) => [...new Set(list.map((a) => a.format))])
+            .catch(() => [])
+        }
+
+        const nonImageAttachments = message.attachments
+          .filter((a) => a.type !== 'image')
+          .map((a) => ({
+            ...(a.filename ? { filename: a.filename } : {}),
+            ...(a.contentType ? { contentType: a.contentType } : {}),
+            type: a.type,
+          }))
+
+        const selection = skillSelector.select(availableSkills, {
+          text: message.text,
+          ...(nonImageAttachments.length ? { attachments: nonImageAttachments } : {}),
+          ...(recentFormats.length ? { recentFormats } : {}),
+        })
+
+        if (selection.skillIds.length > 0) {
+          const batch = await skillLoader
+            .loadSkills(skillActor, selection.skillIds)
+            .catch(() => ({ loaded: [], skipped: [] }))
+          loadedSkills = batch.loaded
+          for (const doc of batch.loaded) {
+            skillSessionState.activeSkillIds.add(doc.id)
+          }
+          if (batch.loaded.length > 0) {
+            logger.info('Skills 自动选择并按需激活', {
+              conversation: message.conversation,
+              selected: batch.loaded.map((d) => d.id),
+              reasons: selection.reasons,
+            })
+          }
         }
       }
     }
-  }
 
-  // 先建工具集再拼提示词：有工具时要在系统提示词里追加「工具使用规范」，
-  // 需要知道这一轮到底开放了哪些（对标 AstrBot 的 TOOL_CALL_PROMPT）
-  //
-  // **人格提示词是追加，不是替换**（`personaPrompt` 单独传）：
-  // 基础提示词里的运行时约定（时间、会话、工具规范、回复格式）不能被丢掉，
-  // 否则配了人格之后模型就丢失回复约定、也不知道有工具了。
-  // 其他插件注册的提示词片段。读失败不该中断对话——这是增强，不是必需品。
-  // 注意它属于 system 的**稳定部分**：只要插件不改片段，前缀缓存就命中。
-  const fragmentBlock = hasCheckpointMessages
-    ? undefined
-    : buildFragmentBlock(await listActiveFragments(ctx.db).catch(() => []))
-
-  const messages = input.checkpoint?.messages ?? buildMessages(effectiveMessage, history, {
-    systemPrompt: config.system_prompt,
-    ...(persona.prompt ? { personaPrompt: persona.prompt } : {}),
-    timezone: config.timezone,
-    historyLimit: config.history_limit,
-    supportsVision: modelInfo?.capabilities.includes('image') ?? false,
-    toolNames: registry.list().map((tool) => tool.definition.name),
-    ...(fragmentBlock ? { pluginPrompts: [fragmentBlock] } : {}),
-    exposeSenderId: config.expose_sender_id,
-    exposeDatetime: config.expose_datetime,
-    ...(persona.beginDialogs.length ? { beginDialogs: persona.beginDialogs } : {}),
-    ...(skillCatalog.length ? { skillCatalog } : {}),
-    ...(activeSkill ? { activeSkill } : {}),
-    // 摘要只在 summary 模式下带：truncate / off 的用户不该多花一次 DO 读
-    ...(summary ? { summary } : {}),
-  })
-  // 正文可能经过 /skill 处理，且与展示用的 displayText 不同，必须保存首次装配值。
-  // 旧检查点没有这份记录时不补造，完成后仍沿用旧历史回放。
-  const historyInput = input.checkpoint
-    ? input.checkpoint.historyInput
-    : {
-        text: effectiveMessage.text,
-        ...(effectiveMessage.quotedText !== undefined ? { quotedText: effectiveMessage.quotedText } : {}),
-        scene: effectiveMessage.scene,
-        receivedAt: effectiveMessage.receivedAt,
-      }
-
-  return runAgentLoop({
-    checkpoint: input.checkpoint,
-    onCheckpoint: async state => {
-      if (historyInput) state.historyInput = historyInput
-      await input.onCheckpoint?.(state)
-    },
-    deadline: input.deadline,
-    llm,
-    registry,
-    logger,
-    model,
-    messages,
-    maxModelSteps: config.max_model_steps,
-    maxToolCalls: config.max_tool_calls,
-    requestTimeoutMs: config.request_timeout_ms,
-    // 取消：signal 打断正在飞的模型调用，isCancelled 在每步开头问一次 DO。
-    // 两条都要有——只靠 signal 的话，abort 只发生在轮询器发现取消的那一刻，
-    // 而在那个 tick 之前到达的步仍会继续；只靠轮询的话，用户按 /stop 之后
-    // 还得等当前这次模型调用自己吐完（可能几十秒）。
-    ...(input.signal ? { signal: input.signal } : {}),
-    isCancelled: () => isRunCancelled(agent, runId, input.leaseId),
-    // 重试下沉到**单次模型调用**：loop 状态与已执行的工具都不重来。
-    retry: input.retry ?? { times: 1, delayMs: RETRY_DELAY_MS },
-    // 每步之前续租：单次 run 最坏 8 步 × 20 秒 = 160 秒，必然超过 LEASE_MS(90s)。
-    // 不续的话另一个执行者会在锁过期后接手同一个 run，用户收到两条回复。
-    onStep: () => renewLease(agent, runId, logger, input.leaseId),
-    // 压缩在 loop 内部每步前执行（工具结果会不断堆进 messages）。
+    // 先建工具集再拼提示词：有工具时要在系统提示词里追加「工具使用规范」，
+    // 需要知道这一轮到底开放了哪些（对标 AstrBot 的 TOOL_CALL_PROMPT）
     //
-    // **loop 里一律用 truncate**，包括 summary 模式：循环内不可能再插一次模型调用
-    // 去摘要而不超事件预算。summary 的差异体现在两处：
-    // 1. 装配上下文时多带一份已有摘要（见 runLoopOnce 里的 summary 读取）；
-    // 2. 压缩丢掉的内容由 `stageSummary` 登记，交给 cron 异步生成摘要。
-    compaction:
-      config.context_compression === 'off'
-        ? { mode: 'off' as const, maxTokens: config.max_context_tokens }
-        : { mode: 'truncate' as const, maxTokens: config.max_context_tokens },
-    toolContext: {
-      db: ctx.db,
-      logger,
-      conversationId: message.conversation,
-      actorId: message.userId,
-      actorRole: message.memberRole ?? 'unknown',
-      scene: message.scene,
-      targetId: message.targetId,
-      runId,
-      stepId: `step-${runId}`,
+    // **人格提示词是追加，不是替换**（`personaPrompt` 单独传）：
+    // 基础提示词里的运行时约定（时间、会话、工具规范、回复格式）不能被丢掉，
+    // 否则配了人格之后模型就丢失回复约定、也不知道有工具了。
+    // 其他插件注册的提示词片段。读失败不该中断对话——这是增强，不是必需品。
+    // 注意它属于 system 的**稳定部分**：只要插件不改片段，前缀缓存就命中。
+    const fragmentBlock = hasCheckpointMessages
+      ? undefined
+      : buildFragmentBlock(await listActiveFragments(ctx.db).catch(() => []))
+
+    // 长期记忆上下文：仅在首次装配消息时按当前说话人与会话作用域做混合检索，
+    // 作为 `<long_term_memory>` 注入本轮 user 消息，不污染 system 前缀缓存、不写进历史行。
+    let memoryContext: string | undefined
+    if (
+      !hasCheckpointMessages &&
+      config.enable_memory &&
+      hasQueryableDb(ctx.db) &&
+      effectiveMessage.userId &&
+      effectiveMessage.userId !== 'scheduler'
+    ) {
+      const actor: MemoryActor = {
+        userId: effectiveMessage.userId,
+        userName: effectiveMessage.userName,
+        scene: effectiveMessage.scene,
+        targetId: effectiveMessage.targetId,
+        memberRole: effectiveMessage.memberRole ?? 'unknown',
+      }
+      const built = await getMemoryEngine()
+        .then((engine) =>
+          engine.buildPromptContext({
+            actor,
+            query: withQuotedText(effectiveMessage.text, effectiveMessage.quotedText),
+            ...(input.signal ? { signal: input.signal } : {}),
+          }),
+        )
+        .catch((err: unknown) => {
+          logger.debug('长期记忆检索跳过', { error: String(err) })
+          return null
+        })
+      if (built?.block) {
+        memoryContext = built.block
+      }
+    }
+
+    const messages = input.checkpoint?.messages ?? buildMessages(effectiveMessage, history, {
+      systemPrompt: config.system_prompt,
+      ...(persona.prompt ? { personaPrompt: persona.prompt } : {}),
       timezone: config.timezone,
-      allowDangerous: input.allowDangerous || message.allowDangerous,
-      ...(message.allowedDangerousTools?.length
-        ? { allowedDangerousTools: message.allowedDangerousTools }
-        : {}),
-      onAudit: config.enable_audit
-        ? async (entry) => {
-            await recordToolAudit(ctx.db, {
-              id: crypto.randomUUID(),
-              conversation: message.conversation,
-              runId,
-              toolName: entry.toolName,
-              argsJson: entry.inputJson,
-              ...(entry.outputJson ? { resultJson: entry.outputJson } : {}),
-              status: entry.status,
-              durationMs: entry.durationMs,
-            }).catch((error: unknown) => {
-              // 审计写失败不该影响对话
-              logger.warn('工具审计写入失败', { error: String(error) })
-            })
-          }
-        : undefined,
-    },
-  })
+      historyLimit: config.history_limit,
+      supportsVision: modelInfo?.capabilities.includes('image') ?? false,
+      toolNames: registry.list().map((tool) => tool.definition.name),
+      ...(fragmentBlock ? { pluginPrompts: [fragmentBlock] } : {}),
+      exposeSenderId: config.expose_sender_id,
+      exposeDatetime: config.expose_datetime,
+      ...(persona.beginDialogs.length ? { beginDialogs: persona.beginDialogs } : {}),
+      ...(skillDiscoveryCatalog.length ? { skillDiscoveryCatalog } : {}),
+      ...(loadedSkills.length ? { loadedSkills } : {}),
+      ...(activeSkill ? { activeSkill } : {}),
+      ...(memoryContext ? { memoryContext } : {}),
+      // 摘要只在 summary 模式下带：truncate / off 的用户不该多花一次 DO 读
+      ...(summary ? { summary } : {}),
+    })
+    // 正文可能经过 /skill 处理，且与展示用的 displayText 不同，必须保存首次装配值。
+    // 旧检查点没有这份记录时不补造，完成后仍沿用旧历史回放。
+    const historyInput = input.checkpoint
+      ? input.checkpoint.historyInput
+      : {
+          text: effectiveMessage.text,
+          ...(effectiveMessage.quotedText !== undefined ? { quotedText: effectiveMessage.quotedText } : {}),
+          scene: effectiveMessage.scene,
+          receivedAt: effectiveMessage.receivedAt,
+        }
+
+    return await runAgentLoop({
+      checkpoint: input.checkpoint,
+      onCheckpoint: async state => {
+        if (historyInput) state.historyInput = historyInput
+        await input.onCheckpoint?.(state)
+      },
+      deadline: input.deadline,
+      llm,
+      registry,
+      logger,
+      model,
+      messages,
+      maxModelSteps: config.max_model_steps,
+      maxToolCalls: config.max_tool_calls,
+      requestTimeoutMs: config.request_timeout_ms,
+      // 取消：signal 打断正在飞的模型调用，isCancelled 在每步开头问一次 DO。
+      // 两条都要有——只靠 signal 的话，abort 只发生在轮询器发现取消的那一刻，
+      // 而在那个 tick 之前到达的步仍会继续；只靠轮询的话，用户按 /stop 之后
+      // 还得等当前这次模型调用自己吐完（可能几十秒）。
+      ...(input.signal ? { signal: input.signal } : {}),
+      isCancelled: () => isRunCancelled(agent, runId, input.leaseId),
+      // 重试下沉到**单次模型调用**：loop 状态与已执行的工具都不重来。
+      retry: input.retry ?? { times: 1, delayMs: RETRY_DELAY_MS },
+      // 每步之前续租：单次 run 最坏 8 步 × 20 秒 = 160 秒，必然超过 LEASE_MS(90s)。
+      // 不续的话另一个执行者会在锁过期后接手同一个 run，用户收到两条回复。
+      onStep: () => renewLease(agent, runId, logger, input.leaseId),
+      // 压缩在 loop 内部每步前执行（工具结果会不断堆进 messages）。
+      //
+      // **loop 里一律用 truncate**，包括 summary 模式：循环内不可能再插一次模型调用
+      // 去摘要而不超事件预算。summary 的差异体现在两处：
+      // 1. 装配上下文时多带一份已有摘要（见 runLoopOnce 里的 summary 读取）；
+      // 2. 压缩丢掉的内容由 `stageSummary` 登记，交给 cron 异步生成摘要。
+      compaction:
+        config.context_compression === 'off'
+          ? { mode: 'off' as const, maxTokens: config.max_context_tokens }
+          : { mode: 'truncate' as const, maxTokens: config.max_context_tokens },
+      toolContext: {
+        db: ctx.db,
+        logger,
+        conversationId: message.conversation,
+        actorId: message.userId,
+        actorRole: message.memberRole ?? 'unknown',
+        scene: message.scene,
+        targetId: message.targetId,
+        runId,
+        stepId: `step-${runId}`,
+        timezone: config.timezone,
+        ...(message.attachments.length ? { inboundAttachments: message.attachments } : {}),
+        allowDangerous: input.allowDangerous || message.allowDangerous,
+        ...(message.allowedDangerousTools?.length
+          ? { allowedDangerousTools: message.allowedDangerousTools }
+          : {}),
+        onAudit: config.enable_audit
+          ? async (entry) => {
+              await recordToolAudit(ctx.db, {
+                id: crypto.randomUUID(),
+                conversation: message.conversation,
+                runId,
+                toolName: entry.toolName,
+                argsJson: entry.inputJson,
+                ...(entry.outputJson ? { resultJson: entry.outputJson } : {}),
+                status: entry.status,
+                durationMs: entry.durationMs,
+              }).catch((error: unknown) => {
+                // 审计写失败不该影响对话
+                logger.warn('工具审计写入失败', { error: String(error) })
+              })
+            }
+          : undefined,
+      },
+    })
+  } finally {
+    await mcpGateway?.close().catch(() => undefined)
+  }
 }
 
 /**
@@ -561,6 +746,8 @@ export async function executeRun(
     // 媒体本身不过内容安全（那是二进制），但 caption 会过。
     let replied = false
     let failedMediaCount = 0
+    const failedMediaDetails: string[] = []
+    let deliveryArtifactEngine: ArtifactEngineBundle | undefined
     // 每条投递前持久化游标；中断后不盲目重复发送结果未知的消息。
     const delivery = checkpoint?.delivery ?? { media: 0, text: false }
     if (checkpoint) checkpoint.delivery = delivery
@@ -572,6 +759,70 @@ export async function executeRun(
         await saveCheckpoint(checkpoint)
       }
       await checkCancelled()
+
+      // 受管 Artifact 文件统一走 `ArtifactDelivery`（支持独立 Delivery Engine 安全链接 `/s/<token>` 交付及 QQ 原生富媒体文件交付）
+      if (item.artifactId) {
+        if (!hasQueryableDb(ctx.db)) {
+          logger.warn('数据库不可查询，无法交付受管文件', {
+            artifactId: item.artifactId,
+            filename: item.filename,
+          })
+          failedMediaCount += 1
+          failedMediaDetails.push(
+            `文件 "${item.filename ?? item.artifactId}" 无法在当前回复通道发送`,
+          )
+          continue
+        }
+        if (!deliveryArtifactEngine) {
+          const r2Ok = await hasR2(ctx)
+          const toolSettingsForDelivery = await getToolSettings(ctx.db).catch(() => undefined)
+          const dlvCfg = extractDeliveryToolConfig(toolSettingsForDelivery?.config ?? {})
+          deliveryArtifactEngine = await ensureArtifactEngineReady(
+            ctx,
+            r2Ok,
+            logger,
+            undefined,
+            deps.retryDelayMs ?? 200,
+            dlvCfg,
+          )
+        }
+        if (!reply.media && !deliveryArtifactEngine.delivery.hasDeliveryEngine()) {
+          logger.warn('回复通道不支持受管文件富媒体交付且未配置 Delivery Engine', {
+            artifactId: item.artifactId,
+            filename: item.filename,
+          })
+          failedMediaCount += 1
+          failedMediaDetails.push(
+            `文件 "${item.filename ?? item.artifactId}" 无法在当前回复通道发送`,
+          )
+          continue
+        }
+        const delivered = await deliveryArtifactEngine.delivery.deliver({
+          actor: {
+            userId: message.userId,
+            conversationId: message.conversation,
+            scene: message.scene,
+            targetId: message.targetId,
+            runId,
+            isBotAdmin: (ctx.botAdmins ?? []).includes(message.userId),
+          },
+          artifactId: item.artifactId,
+          ...(item.artifactVersion !== undefined ? { version: item.artifactVersion } : {}),
+          ...(item.caption ? { caption: item.caption } : {}),
+          ...(reply.media ? { sendMedia: (mediaPayload) => reply.media!(mediaPayload) } : {}),
+          sendText: (text) => reply(text),
+        })
+        if (delivered.ok) {
+          replied = true
+        } else {
+          failedMediaCount += 1
+          if (delivered.errorMessage) {
+            failedMediaDetails.push(delivered.errorMessage)
+          }
+        }
+        continue
+      }
+
       if (!reply.media) {
         logger.warn('回复通道不支持媒体，退化为纯文本链接', { type: item.type })
         const fallback = item.url ? `${item.caption ?? ''} ${item.url}`.trim() : (item.caption ?? '')
@@ -623,14 +874,20 @@ export async function executeRun(
         logger.warn('出站内容命中安全关键词，已拦截', { conversation: message.conversation })
         replied = (await reply(BLOCKED_REPLY).catch(() => false)) || replied
       } else if (outbound) {
+        const reasonSuffix = failedMediaDetails.length
+          ? `：${failedMediaDetails.join('；')}`
+          : '，请稍后重试'
         const text =
           failedMediaCount > 0
-            ? `${outbound.text}\n\n（注：有 ${failedMediaCount} 个媒体附件发送失败，请稍后重试）`
+            ? `${outbound.text}\n\n（注：有 ${failedMediaCount} 个媒体附件发送失败${reasonSuffix}）`
             : outbound.text
         replied = (await reply(text)) || replied
       } else {
+        const reasonSuffix = failedMediaDetails.length
+          ? `：${failedMediaDetails.join('；')}`
+          : '，请稍后重试。'
         replied =
-          (await reply(`有 ${failedMediaCount} 个媒体附件发送失败，请稍后重试。`).catch(() => false)) ||
+          (await reply(`有 ${failedMediaCount} 个媒体附件发送失败${reasonSuffix}`).catch(() => false)) ||
           replied
       }
     }
@@ -698,7 +955,59 @@ export async function executeRun(
         : {}),
     })
 
-    // 6. 统计（一天一行，不随消息数线性增长）
+    // 6. 长期记忆写入管道（显式「记住 / 偏好变更 / 忘掉」即时落库，其余进低频队列交给 cron）
+    if (
+      !outboundBlocked &&
+      config.enable_memory &&
+      hasQueryableDb(ctx.db) &&
+      message.userId &&
+      message.userId !== 'scheduler'
+    ) {
+      const mutatedByMemoryTool = result.toolTraces.some(
+        (trace) =>
+          (trace.name === 'memory.remember' ||
+            trace.name === 'memory.update' ||
+            trace.name === 'memory.forget') &&
+          trace.status === 'success',
+      )
+      await createMemoryEngineFromContext(ctx)
+        .then(async (engine) => {
+          if (mutatedByMemoryTool) {
+            await engine.store
+              .touchUser({
+                userId: message.userId,
+                ...(message.userName ? { displayName: message.userName } : {}),
+                scene: message.scene,
+              })
+              .catch(() => undefined)
+            return
+          }
+          const toolSummary = result.toolTraces.length
+            ? result.toolTraces.map((t) => `${t.name}:${t.status}`).join(', ')
+            : undefined
+          await engine.ingestCompletedTurn({
+            actor: {
+              userId: message.userId,
+              userName: message.userName,
+              scene: message.scene,
+              targetId: message.targetId,
+              memberRole: message.memberRole ?? 'unknown',
+            },
+            conversation: message.conversation,
+            userText: withQuotedText(message.text, message.quotedText),
+            ...(assistantContent ? { assistantText: assistantContent } : {}),
+            ...(toolSummary ? { toolSummary } : {}),
+            ...(message.passiveMessageId ? { messageId: message.passiveMessageId } : {}),
+            // 内联路径不在这里同步阻塞调 LLM 提取（仅入队或由 cron 低频批处理）
+            llm: null,
+          })
+        })
+        .catch((err: unknown) => {
+          logger.debug('长期记忆写入跳过', { error: String(err) })
+        })
+    }
+
+    // 7. 统计（一天一行，不随消息数线性增长）
     await bumpDailyStats(ctx.db, dayKey(config.timezone), {
       runs: 1,
       toolCalls: result.toolCalls,
@@ -816,6 +1125,97 @@ export async function hasR2(ctx: PluginContext<AgentConfig>): Promise<boolean> {
  * 分开关关掉时，那组工具**根本不注册**——模型看不到它们，
  * 也就不会尝试调用后被权限拒绝（那样既费 token 又让模型困惑）。
  */
+export interface BuildRegistryExtras {
+  mcpGateway?: MCPGateway
+  getMemoryEngine?: () => Promise<MemoryEngine>
+  getArtifactEngine?: () => Promise<ArtifactEngineBundle>
+  skillRegistry?: SkillRegistry
+  skillLoader?: SkillLoader
+  skillSessionState?: SkillRuntimeSessionState
+  allowedSkills?: readonly string[]
+}
+
+const migratedArtifactDbs = new WeakSet<object>()
+
+function extractConverterToolConfig(
+  toolConfig: Record<string, Record<string, string>>,
+): ArtifactConverterConfig {
+  const conv = toolConfig['artifact.convert'] ?? {}
+  const artifactWorkerUrl = conv['artifactWorkerUrl']?.trim()
+  const gotenbergUrl = conv['gotenbergUrl']?.trim()
+  const apiKey = conv['apiKey']?.trim()
+  return {
+    ...(artifactWorkerUrl ? { artifactWorkerUrl } : {}),
+    ...(gotenbergUrl ? { gotenbergUrl } : {}),
+    ...(apiKey ? { apiKey } : {}),
+  }
+}
+
+interface ExtractedDeliveryToolConfig {
+  deliveryClient?: XiaomanDeliveryClient
+  deliveryMode?: DeliveryMode
+}
+
+export function extractDeliveryToolConfig(
+  toolConfig: Record<string, Record<string, string>>,
+): ExtractedDeliveryToolConfig {
+  const raw = toolConfig['artifact.export'] ?? {}
+  const baseUrl = raw['deliveryEngineUrl']?.trim()
+  const apiKey = raw['deliveryApiKey']?.trim()
+  const modeRaw = raw['deliveryMode']?.trim()
+  const deliveryMode: DeliveryMode | undefined =
+    modeRaw === 'delivery-link' || modeRaw === 'hybrid' || modeRaw === 'qq-file'
+      ? modeRaw
+      : undefined
+
+  if (!baseUrl || !apiKey) {
+    return deliveryMode ? { deliveryMode } : {}
+  }
+  return {
+    deliveryClient: new XiaomanDeliveryClient({ baseUrl, apiKey }),
+    ...(deliveryMode ? { deliveryMode } : {}),
+  }
+}
+
+export async function ensureArtifactEngineReady(
+  ctx: PluginContext<AgentConfig>,
+  r2Ready: boolean,
+  logger: Logger,
+  converterConfig?: ArtifactConverterConfig,
+  deliveryRetryDelayMs?: number,
+  deliveryToolConfig?: ExtractedDeliveryToolConfig,
+): Promise<ArtifactEngineBundle> {
+  const dbObj = ctx.db as unknown as object
+  if (
+    dbObj &&
+    typeof (ctx.db as unknown as { exec?: unknown }).exec === 'function' &&
+    !migratedArtifactDbs.has(dbObj)
+  ) {
+    await applyArtifactMigrations(ctx.db).catch(() => undefined)
+    migratedArtifactDbs.add(dbObj)
+  }
+  return createArtifactEngine({
+    db: ctx.db,
+    ...(ctx.r2 ? { r2: ctx.r2 } : {}),
+    r2Ready,
+    logger,
+    ...(converterConfig ? { converterConfig } : {}),
+    ...(deliveryRetryDelayMs !== undefined ? { deliveryRetryDelayMs } : {}),
+    ...(deliveryToolConfig?.deliveryClient ? { deliveryClient: deliveryToolConfig.deliveryClient } : {}),
+    ...(deliveryToolConfig?.deliveryMode ? { deliveryMode: deliveryToolConfig.deliveryMode } : {}),
+  })
+}
+
+function hasQueryableDb(db: unknown): boolean {
+  if (!db || typeof db !== 'object') return false
+  const candidate = db as Record<string, unknown>
+  return (
+    typeof candidate['first'] === 'function' &&
+    typeof candidate['all'] === 'function' &&
+    typeof candidate['run'] === 'function'
+  )
+}
+
 export async function buildRegistry(
   ctx: PluginContext<AgentConfig>,
   config: AgentConfig,
@@ -831,6 +1231,7 @@ export async function buildRegistry(
   invocation?: ToolInvocation | null,
   /** 明确开启的插件工具；管理目录仍展示所有项，运行时才应用。 */
   enabledTools: ReadonlySet<string> = new Set(),
+  extras?: BuildRegistryExtras,
 ): Promise<ToolRegistry> {
   if (!config.enable_tools) return createToolRegistry([])
 
@@ -871,8 +1272,66 @@ export async function buildRegistry(
     tools.push(...createVfsTools(ctx.db, r2Ready ? ctx.r2 : undefined))
   }
 
+  if (config.enable_memory) {
+    const memoryEngineGetter =
+      extras?.getMemoryEngine ?? (() => createMemoryEngineFromContext(ctx))
+    tools.push(...createMemoryTools(memoryEngineGetter))
+  }
+
+  if (config.enable_skills || config.enable_artifacts) {
+    const sRegistry =
+      extras?.skillRegistry ?? new SkillRegistry(hasQueryableDb(ctx.db) ? { db: ctx.db } : {})
+    const sLoader = extras?.skillLoader ?? new SkillLoader(sRegistry)
+    tools.push(
+      ...createSkillTools({
+        registry: sRegistry,
+        loader: sLoader,
+        botAdmins: ctx.botAdmins ?? [],
+        ...(extras?.allowedSkills !== undefined ? { allowedSkills: extras.allowedSkills } : {}),
+        ...(extras?.skillSessionState ? { sessionState: extras.skillSessionState } : {}),
+      }),
+    )
+  }
+
+  if (config.enable_artifacts) {
+    const converterCfg = extractConverterToolConfig(toolConfig)
+    const deliveryCfg = extractDeliveryToolConfig(toolConfig)
+    const artifactEngineGetter =
+      extras?.getArtifactEngine ??
+      (() => ensureArtifactEngineReady(ctx, r2Ready, ctx.logger, converterCfg, undefined, deliveryCfg))
+    tools.push(
+      ...createArtifactTools({
+        getService: async () => (await artifactEngineGetter()).service,
+        getDelivery: async () => (await artifactEngineGetter()).delivery,
+        enqueueJob: (job) => enqueueArtifactJob(ctx.db, job),
+        botAdmins: ctx.botAdmins ?? [],
+      }),
+    )
+  }
+
   // 目录和执行均由框架提供；凭据只在闭包中传递，不进入模型提示词。
   tools.push(...await loadFrameworkTools(ctx, invocation))
+
+  // 远程 MCP 工具：经过管理员配置授权后自动接入同一套 ToolRegistry 与权限层级。
+  if (config.enable_mcp && hasQueryableDb(ctx.db)) {
+    const gateway = extras?.mcpGateway ?? createMCPGateway({ db: ctx.db, logger: ctx.logger })
+    try {
+      const mcpTools = await gateway
+        .loadTools({
+          includeDisabledForCatalog: invocation === undefined,
+          autoDiscoverUntested: invocation !== undefined,
+        })
+        .catch((error: unknown) => {
+          ctx.logger.debug('加载 MCP 工具目录跳过', { error: String(error) })
+          return []
+        })
+      tools.push(...mcpTools)
+    } finally {
+      if (!extras?.mcpGateway) {
+        await gateway.close().catch(() => undefined)
+      }
+    }
+  }
 
   // 两道收窄，都在末尾统一做。**关掉是硬关**：工具根本不注册，
   // 模型看不到就不会尝试调用后被权限拒绝——那样既费 token 又让模型困惑。
@@ -1000,5 +1459,119 @@ export function dayKey(timezone: string): string {
     return new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date())
   } catch {
     return new Date().toISOString().slice(0, 10)
+  }
+}
+
+
+/**
+ * 每次 cron 最多处理一个持久化文件任务。生成与交付均脱离 LLM 工具调用窗口；
+ * D1 lease 允许 Worker 中断后由下一轮 cron 安全接管。
+ */
+export async function processOneArtifactAsyncJob(
+  ctx: PluginContext<AgentConfig>,
+): Promise<boolean> {
+  const job = await claimArtifactJob(ctx.db)
+  if (!job) return false
+
+  const target = { scene: job.scene as import('@qqbot/sdk').Scene, id: job.target_id }
+  try {
+    const settings = await getToolSettings(ctx.db).catch(() => undefined)
+    const deliveryConfig = extractDeliveryToolConfig(settings?.config ?? {})
+    const engine = await ensureArtifactEngineReady(
+      ctx,
+      await hasR2(ctx),
+      ctx.logger,
+      undefined,
+      200,
+      deliveryConfig,
+    )
+
+    const actor = {
+      userId: job.user_id,
+      conversationId: job.user_conversation,
+      scene: job.scene,
+      targetId: job.target_id,
+      runId: job.run_id,
+      isBotAdmin: (ctx.botAdmins ?? []).includes(job.user_id),
+    }
+
+    let artifactId = job.artifact_id
+    if (!artifactId) {
+      const created = await engine.service.create(actor, {
+        format: job.format,
+        ...(job.filename ? { filename: job.filename } : {}),
+        spec: parseArtifactJobSpec(job) as never,
+      })
+      artifactId = created.artifact.id
+      await setArtifactJobArtifact(ctx.db, job.id, artifactId)
+      ctx.logger.info('异步文件生成完成，开始交付', {
+        jobId: job.id,
+        artifactId,
+        filename: created.artifact.filename,
+        fileSize: created.artifact.fileSize,
+        checksum: created.artifact.checksum,
+        validationScore: created.validation.score,
+      })
+    }
+
+    if (!job.deliver) {
+      await completeArtifactJob(ctx.db, job.id)
+      ctx.logger.info('异步文件生成完成（按请求不发送 QQ）', { jobId: job.id, artifactId })
+      return true
+    }
+
+    const delivered = await engine.delivery.deliver({
+      actor,
+      artifactId,
+      ...(job.caption ? { caption: job.caption } : {}),
+      // Default delivery is QQ-native file upload. An external Delivery Engine is
+      // optional and is selected only when explicitly configured.
+      sendMedia: async (item: import('../tools/types.js').OutboundMedia) => {
+        const payload = item.type === 'image'
+          ? {
+              ...(item.caption ? { text: item.caption } : {}),
+              image: { ...(item.url ? { url: item.url } : {}), ...(item.base64 ? { base64: item.base64 } : {}) },
+            }
+          : {
+              ...(item.caption ? { text: item.caption } : {}),
+              media: {
+                type: item.type,
+                ...(item.url ? { url: item.url } : {}),
+                ...(item.base64 ? { base64: item.base64 } : {}),
+                ...(item.filename ? { filename: item.filename } : {}),
+              },
+            }
+        const result = await ctx.api.sendMessage(target, payload)
+        return result.ok
+      },
+      sendText: async (message) => {
+        const result = await ctx.api.sendMessage(target, message)
+        return result.ok
+      },
+    })
+    if (!delivered.ok) {
+      throw new Error(delivered.errorMessage ?? '文件已生成，但 Delivery Engine 未能完成 QQ 交付')
+    }
+
+    await completeArtifactJob(ctx.db, job.id)
+    ctx.logger.info('异步文件任务与 QQ 交付完成', {
+      jobId: job.id,
+      artifactId,
+      deliveryMode: 'delivery-link',
+      fileSize: delivered.fileSize,
+    })
+    return true
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    await failArtifactJob(ctx.db, job, message)
+    if (job.attempts >= 3) {
+      await ctx.api.sendMessage(target, `文件任务 ${job.id} 最终失败：${message.slice(0, 300)}`).catch(() => undefined)
+    }
+    ctx.logger.error('异步文件任务处理失败', {
+      jobId: job.id,
+      attempt: job.attempts,
+      error: message,
+    })
+    return true
   }
 }

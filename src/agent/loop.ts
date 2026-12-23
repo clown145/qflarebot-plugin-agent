@@ -322,7 +322,20 @@ export async function runAgentLoop(options: LoopOptions): Promise<LoopResult> {
         state.outbound.push(execution.result.outbound)
         state.repliedByTool = true
       }
-      if (execution.result.artifacts?.length) state.outbound.push(...execution.result.artifacts)
+      if (execution.result.artifacts?.length) {
+        for (const art of execution.result.artifacts) {
+          const isDuplicateArtifact =
+            art.artifactId !== undefined &&
+            state.outbound.some(
+              (existing) =>
+                existing.artifactId === art.artifactId &&
+                existing.artifactVersion === art.artifactVersion,
+            )
+          if (!isDuplicateArtifact) {
+            state.outbound.push(art)
+          }
+        }
+      }
       state.toolTraces.push(toToolTrace(toolCall.name, toolCall.arguments, execution.result))
       // 工具结果入队时就地截断超大输出，避免后续步数超限后回头改写已发出的 tool 消息击穿同轮缓存。
       let resultMessage = execution.resultMessage

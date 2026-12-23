@@ -73,11 +73,18 @@ describe('交互结构：页内标签而不是侧边导航', () => {
     expect(PAGE_HTML).not.toContain('<aside')
   })
 
-  it('五个标签一一对应面板', () => {
+  it('八个标签一一对应面板', () => {
     const tabs = [...PAGE_HTML.matchAll(/data-tab="(\w+)"/g)].map((m) => m[1]).sort()
     const panels = [...PAGE_HTML.matchAll(/data-panel="(\w+)"/g)].map((m) => m[1]).sort()
-    expect(tabs).toEqual(['behavior', 'data', 'model', 'skills', 'tools'])
+    expect(tabs).toEqual(['behavior', 'data', 'delivery', 'mcp', 'memory', 'model', 'skills', 'tools'])
     expect(panels).toEqual(tabs)
+  })
+
+  it('文件引擎标签存在独立面板与配置入口', () => {
+    expect(PAGE_HTML).toContain('data-tab="delivery"')
+    expect(PAGE_HTML).toContain('data-panel="delivery"')
+    expect(PAGE_HTML).toContain('id="deliveryConfigBtn"')
+    expect(PAGE_HTML).toContain('id="deliverySummary"')
   })
 
   it('标签记在地址里，刷新不跳回第一个', () => {
@@ -141,6 +148,8 @@ describe('信息架构：每块内容在正确的标签里', () => {
     ['behavior', ['系统提示词', '群聊唤醒', '能力开关', '限额']],
     ['tools', ['工具']],
     ['skills', ['技能']],
+    ['memory', ['记忆概览', '长期记忆', '用户画像', '记忆提取策略']],
+    ['mcp', ['MCP 服务', '可用工具', '调用记录']],
     ['data', ['会话', '定时任务', '工具调用', '最近 14 天']],
   ])('%s 标签包含约定的卡片', (panel, titles) => {
     const content = panelContent(panel)
@@ -274,6 +283,7 @@ describe('单项已改标记与恢复', () => {
       'max_model_steps', 'max_tool_calls', 'history_limit', 'request_timeout_ms',
       'timezone', 'context_compression', 'max_context_tokens', 'rate_limit_per_minute',
       'enable_tools', 'enable_vfs', 'enable_schedule', 'enable_skills',
+      'enable_memory', 'enable_mcp',
       'enable_audit', 'show_typing', 'content_filter_keywords',
       'personas', 'default_persona',
     ]) {

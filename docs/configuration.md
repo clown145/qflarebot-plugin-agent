@@ -326,6 +326,9 @@ token 按字符估算（CJK 约 0.6/字、其他约 0.3/字符），
 | `enable_tools` | 开 | 工具调用总开关。关掉就是纯聊天 |
 | `enable_vfs` | **开** | 虚拟工作区。不绑 R2 也能存 8KB 以内的文本；绑了 R2 才支持大文件 |
 | `enable_schedule` | **关** | 动态定时任务（模型能自己建提醒）。需要 cron |
+| `enable_skills` | **关** | 启用技能目录与 `/skill` 激活 |
+| `enable_memory` | **开** | 长期记忆引擎（D1 + 可插拔向量索引，支持跨会话记忆提取、检索、去重与严格隐私作用域隔离） |
+| `enable_mcp` | **开** | 远程 MCP 服务网关（连接管理员授权的 Streamable HTTP MCP Server，自动发现并调用外部工具） |
 | `enable_audit` | **关** | 把工具调用记进 D1。排障用，**会消耗 D1 写入额度** |
 | `show_typing` | 开 | 回复前显示「正在输入」（仅单聊有效） |
 | `isolate_sessions` | **关** | 群聊按成员隔离会话（每人一段独立历史） |
@@ -431,6 +434,9 @@ system prompt 仍跨轮稳定，**不影响缓存**。
   "enable_tools": true,
   "enable_vfs": true,
   "enable_schedule": false,
+  "enable_skills": false,
+  "enable_memory": true,
+  "enable_mcp": true,
   "enable_audit": false,
   "show_typing": true,
   "timezone": "Asia/Shanghai",

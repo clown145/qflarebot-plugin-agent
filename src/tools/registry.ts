@@ -53,6 +53,7 @@ export interface ToolExecuteInput {
   toolCallId: string
   input: unknown
   timezone: string
+  inboundAttachments?: readonly import('../types.js').MessageAttachment[]
   allowDangerous?: boolean
   allowedDangerousTools?: readonly string[]
   /** 审计回调；不传就不记 */
@@ -95,6 +96,7 @@ export function createToolRegistry(tools: RegisteredTool[]): ToolRegistry {
         toolCallId: input.toolCallId,
         input: input.input,
         timezone: input.timezone,
+        ...(input.inboundAttachments ? { inboundAttachments: input.inboundAttachments } : {}),
         allowDangerous: input.allowDangerous,
         allowedDangerousTools: input.allowedDangerousTools,
       }
