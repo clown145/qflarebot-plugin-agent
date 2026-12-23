@@ -63,6 +63,26 @@ describe('artifact async job queue', () => {
     expect(row).toEqual({ status: 'succeeded', artifact_id: 'art_persisted', lease_until: null })
   })
 
+  it('reclaims an expired worker lease after an interrupted attempt', async () => {
+    const database = db()
+    await enqueueArtifactJob(database, {
+      userId: 'user-4',
+      conversationId: 'c2c:user-4',
+      scene: 'c2c',
+      targetId: 'user-4',
+      runId: 'run-4',
+      format: 'docx',
+      deliver: true,
+      spec: { title: 'Lease recovery', blocks: [{ type: 'paragraph', text: 'Resume safely' }] },
+    })
+    const now = Date.now()
+    const first = await claimArtifactJob(database, now)
+    expect(first?.attempts).toBe(1)
+    const recovered = await claimArtifactJob(database, now + 120_001)
+    expect(recovered?.id).toBe(first?.id)
+    expect(recovered?.attempts).toBe(2)
+  })
+
   it('requeues retryable failures and preserves attempt count', async () => {
     const database = db()
     await enqueueArtifactJob(database, {
