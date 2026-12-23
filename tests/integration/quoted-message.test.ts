@@ -137,6 +137,7 @@ describe('引用文字和图片通过真实框架进入模型与历史', () => {
   it('引用纯文字和其他文件也保留上下文，未解析的文件明确只提供元信息', async () => {
     const h = await app()
     await send(h, { content: '/解释引用内容', message_type: 103, msg_elements: [{
+      msg_idx: 'REFIDX_text_file',
       content: '这是文档说明',
       attachments: [{ url: 'https://example.com/report.pdf', filename: 'report.pdf', content_type: 'application/pdf' }],
     }] })
