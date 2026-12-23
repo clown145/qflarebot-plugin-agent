@@ -1485,7 +1485,7 @@ export async function processOneArtifactAsyncJob(
       200,
       deliveryConfig,
     )
-    if (!engine.delivery.hasDeliveryEngine()) {
+    if (job.deliver && !engine.delivery.hasDeliveryEngine()) {
       throw new Error('Delivery Engine 未配置或不可用：请在 artifact.export 工具配置 deliveryEngineUrl 与 deliveryApiKey')
     }
 
