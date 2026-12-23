@@ -1163,12 +1163,14 @@ describe('Phase 6 — 小满 Artifact Engine V1.0 + Skills Engine V1.0 全链路
     const t6WallMs = Math.round(performance.now() - t6Start)
 
     expect(app.uploadedFiles).toHaveLength(4)
-    expect(app.uploadedFiles.map((f) => f.fileName)).toEqual([
+    // The three initial create jobs are independently claimed by the worker; assert the delivered set,
+    // not an ordering guarantee across jobs queued within the same millisecond.
+    expect(app.uploadedFiles.map((f) => f.fileName).sort()).toEqual([
       '华东智慧零售商业分析报告.docx',
       '华东智慧零售商业分析演示.pptx',
       '华东智慧零售商业分析数据表.xlsx',
       '华东智慧零售商业分析报告.pdf',
-    ])
+    ].sort())
 
     // 逐一重读校验四份通过 QQ 发送的文件内容均含 1,860 / 820 核心数据且结构 100% 合法
     const [fDocx, fPptx, fXlsx, fPdf] = app.uploadedFiles as [
