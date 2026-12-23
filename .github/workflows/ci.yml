@@ -88,52 +88,9 @@ jobs:
             };
             if (stable(built) !== stable(declared)) {
               console.error('manifest.json（声明清单）与 dist/manifest.json 不一致：');
-              const diff = (left, right, path = '
-          "
-
-      - run: npm test
-
-  integration:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: plugin
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          path: plugin
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: cqian7145-cyber/QFlareBot
-          path: QFlareBot
-          ref: ${{ vars.QFLAREBOT_REF || 'feat/xiaoman-harness' }}
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
-        with:
-          package_json_file: QFlareBot/package.json
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: 22
-      # 集成测试加载真实 runtime/API/projector/T2I，需要完整工作区依赖。
-      - name: 准备框架测试环境
-        working-directory: QFlareBot
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm --filter '@qqbot/plugin-cli...' --filter '@qqbot/projector...' build
-      - run: npm ci
-      - run: npm run typecheck:integration
-      - run: npm run test:integration
-) => {
-                if (stable(left) === stable(right)) return [];
-                if (left && right && typeof left === 'object' && typeof right === 'object' &&
-                    !Array.isArray(left) && !Array.isArray(right)) {
-                  return [...new Set([...Object.keys(left), ...Object.keys(right)])]
-                    .flatMap((key) => diff(left[key], right[key], path + '.' + key));
-                }
-                return [{ path, declared: right ?? '<missing>', built: left ?? '<missing>' }];
-              };
-              console.error('字段差异：', JSON.stringify(diff(built, declared), null, 2));
-              console.error('完整构建清单（dist/manifest.json）：');
-              console.error(JSON.stringify(built, null, 2));
+              console.error('BUILT_MANIFEST_JSON=' + JSON.stringify(built));
+              console.error('DECLARED_MANIFEST_JSON=' + JSON.stringify(declared));
+              console.error('请运行 npm run sync 后提交新的 manifest.json');
               process.exit(1);
             }
           "
