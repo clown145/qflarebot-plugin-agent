@@ -10,7 +10,7 @@ setupIntegrationTests()
 const imageUrl = 'https://example.com/quoted.png?signature=temporary'
 const quoted = (content = '原消息说明') => ({
   message_type: 103,
-  msg_elements: [{ content, attachments: [{ url: imageUrl, content_type: 'image/png' }] }],
+  msg_elements: [{ msg_idx: 'REFIDX_quoted', content, attachments: [{ url: imageUrl, content_type: 'image/png' }] }],
 })
 
 async function app(vision = true) {
