@@ -563,7 +563,31 @@ export const SCHEMA_STATEMENTS = [
    ) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS {artifact_deliveries_time_idx} ON {artifact_deliveries}(created_at)`,
 
-  // 5. 未绑定 R2 的本地/轻量部署内联二进制暂存兜底表（绑定 R2 时优先走 R2）
+  // 5. 持久化异步文件生成队列：模型请求只入队，cron 执行生成、质检与 QQ 交付
+  `CREATE TABLE IF NOT EXISTS {artifact_async_jobs} (
+     id TEXT PRIMARY KEY,
+     user_id TEXT NOT NULL,
+     user_conversation TEXT NOT NULL,
+     scene TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     run_id TEXT NOT NULL,
+     format TEXT NOT NULL,
+     filename TEXT,
+     spec_json TEXT NOT NULL,
+     caption TEXT,
+     deliver INTEGER NOT NULL DEFAULT 1,
+     status TEXT NOT NULL DEFAULT 'pending',
+     attempts INTEGER NOT NULL DEFAULT 0,
+     artifact_id TEXT,
+     error_message TEXT,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     next_attempt_at INTEGER NOT NULL,
+     lease_until INTEGER
+   ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS {artifact_async_jobs_due_idx} ON {artifact_async_jobs}(status, next_attempt_at, created_at)`,
+
+  // 6. 未绑定 R2 的本地/轻量部署内联二进制暂存兜底表（绑定 R2 时优先走 R2）
   `CREATE TABLE IF NOT EXISTS {artifact_inline_blobs} (
      r2_key TEXT PRIMARY KEY,
      data_base64 TEXT NOT NULL,

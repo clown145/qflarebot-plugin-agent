@@ -29,7 +29,7 @@ import { configSchema, defaultConfig } from './config/index.js'
 import { Agent } from './do/agent-object.js'
 import type { InboundMessage } from './types.js'
 import type { LLMService } from './llm/contract.js'
-import { dayKey, ensureArtifactEngineReady, executeRun, hasR2, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
+import { dayKey, ensureArtifactEngineReady, executeRun, hasR2, processOneArtifactAsyncJob, replyFromSession, type ReplyFn, type RunDeps } from './agent/run.js'
 import { coreTools } from './agent/plugin-tool-adapter.js'
 import { conversationKey, isTextMessage, toInboundMessage } from './agent/inbound.js'
 import { decideWake } from './agent/wake.js'
@@ -571,6 +571,11 @@ export default definePlugin<AgentConfig>({
           await maybePruneArtifacts(ctx, now)
         }
         await serviceConversationObjects(ctx, startedAt)
+        if (cfg.enable_artifacts && Date.now() - startedAt < CRON_BUDGET_MS - 8_000) {
+          await processOneArtifactAsyncJob(ctx).catch((error: unknown) => {
+            ctx.logger.error('异步文件任务调度失败', { error: String(error) })
+          })
+        }
         await maybeFlushMemoryQueue(ctx, startedAt, cfg)
       },
     },

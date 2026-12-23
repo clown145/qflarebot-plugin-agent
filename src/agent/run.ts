@@ -66,6 +66,14 @@ import { createMemoryEngineFromContext, type MemoryEngine } from '../memory/engi
 import { createMemoryTools } from '../memory/tools.js'
 import type { MemoryActor } from '../memory/types.js'
 import { createMCPGateway, type MCPGateway } from '../mcp/index.js'
+import {
+  claimArtifactJob,
+  completeArtifactJob,
+  enqueueArtifactJob,
+  failArtifactJob,
+  parseArtifactJobSpec,
+  setArtifactJobArtifact,
+} from '../artifacts/async-jobs.js'
 
 /** release / retryLater 之后可能返回「队列里下一个已认领的 run」 */
 export interface NextRun {
@@ -1148,7 +1156,7 @@ interface ExtractedDeliveryToolConfig {
   deliveryMode?: DeliveryMode
 }
 
-function extractDeliveryToolConfig(
+export function extractDeliveryToolConfig(
   toolConfig: Record<string, Record<string, string>>,
 ): ExtractedDeliveryToolConfig {
   const raw = toolConfig['artifact.export'] ?? {}
@@ -1295,6 +1303,7 @@ export async function buildRegistry(
       ...createArtifactTools({
         getService: async () => (await artifactEngineGetter()).service,
         getDelivery: async () => (await artifactEngineGetter()).delivery,
+        enqueueJob: (job) => enqueueArtifactJob(ctx.db, job),
         botAdmins: ctx.botAdmins ?? [],
       }),
     )
@@ -1450,5 +1459,102 @@ export function dayKey(timezone: string): string {
     return new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date())
   } catch {
     return new Date().toISOString().slice(0, 10)
+  }
+}
+
+
+/**
+ * 每次 cron 最多处理一个持久化文件任务。生成与交付均脱离 LLM 工具调用窗口；
+ * D1 lease 允许 Worker 中断后由下一轮 cron 安全接管。
+ */
+export async function processOneArtifactAsyncJob(
+  ctx: PluginContext<AgentConfig>,
+): Promise<boolean> {
+  const job = await claimArtifactJob(ctx.db)
+  if (!job) return false
+
+  const target = { scene: job.scene as import('@qqbot/sdk').Scene, id: job.target_id }
+  try {
+    const settings = await getToolSettings(ctx.db).catch(() => undefined)
+    const deliveryConfig = extractDeliveryToolConfig(settings?.config ?? {})
+    const engine = await ensureArtifactEngineReady(
+      ctx,
+      await hasR2(ctx),
+      ctx.logger,
+      undefined,
+      200,
+      deliveryConfig,
+    )
+    if (job.deliver && !engine.delivery.hasDeliveryEngine()) {
+      throw new Error('Delivery Engine 未配置或不可用：请在 artifact.export 工具配置 deliveryEngineUrl 与 deliveryApiKey')
+    }
+
+    const actor = {
+      userId: job.user_id,
+      conversationId: job.user_conversation,
+      scene: job.scene,
+      targetId: job.target_id,
+      runId: job.run_id,
+      isBotAdmin: (ctx.botAdmins ?? []).includes(job.user_id),
+    }
+
+    let artifactId = job.artifact_id
+    if (!artifactId) {
+      const created = await engine.service.create(actor, {
+        format: job.format,
+        ...(job.filename ? { filename: job.filename } : {}),
+        spec: parseArtifactJobSpec(job) as never,
+      })
+      artifactId = created.artifact.id
+      await setArtifactJobArtifact(ctx.db, job.id, artifactId)
+      ctx.logger.info('异步文件生成完成，开始交付', {
+        jobId: job.id,
+        artifactId,
+        filename: created.artifact.filename,
+        fileSize: created.artifact.fileSize,
+        checksum: created.artifact.checksum,
+        validationScore: created.validation.score,
+      })
+    }
+
+    if (!job.deliver) {
+      await completeArtifactJob(ctx.db, job.id)
+      ctx.logger.info('异步文件生成完成（按请求不发送 QQ）', { jobId: job.id, artifactId })
+      return true
+    }
+
+    const delivered = await engine.delivery.deliver({
+      actor,
+      artifactId,
+      ...(job.caption ? { caption: job.caption } : {}),
+      sendText: async (message) => {
+        const result = await ctx.api.sendMessage(target, message)
+        return result.ok
+      },
+    })
+    if (!delivered.ok) {
+      throw new Error(delivered.errorMessage ?? '文件已生成，但 Delivery Engine 未能完成 QQ 交付')
+    }
+
+    await completeArtifactJob(ctx.db, job.id)
+    ctx.logger.info('异步文件任务与 QQ 交付完成', {
+      jobId: job.id,
+      artifactId,
+      deliveryMode: 'delivery-link',
+      fileSize: delivered.fileSize,
+    })
+    return true
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    await failArtifactJob(ctx.db, job, message)
+    if (job.attempts >= 3) {
+      await ctx.api.sendMessage(target, `文件任务 ${job.id} 最终失败：${message.slice(0, 300)}`).catch(() => undefined)
+    }
+    ctx.logger.error('异步文件任务处理失败', {
+      jobId: job.id,
+      attempt: job.attempts,
+      error: message,
+    })
+    return true
   }
 }

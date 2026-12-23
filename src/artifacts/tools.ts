@@ -25,6 +25,7 @@ import type { MessageAttachment } from '../types.js'
 import { base64ToUint8 } from './binary.js'
 import { DEFAULT_MAX_ARTIFACT_BYTES } from './security.js'
 import type { ArtifactDelivery } from './delivery.js'
+import type { ArtifactAsyncJobInput } from './async-jobs.js'
 import type { ArtifactService } from './service.js'
 import {
   ARTIFACT_FORMATS,
@@ -100,6 +101,8 @@ export interface CreateArtifactToolsOptions {
   fetchImpl?: typeof fetch
   /** 本地测试允许下载 localhost 附件 URL */
   allowLocalhostAttachmentFetch?: boolean
+  /** 生产环境注入持久化队列；测试或本地工具集可省略以保持同步执行。 */
+  enqueueJob?: (input: ArtifactAsyncJobInput) => Promise<string>
 }
 
 function toArtifactActor(
@@ -142,7 +145,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         name: 'artifact.create',
         title: '创建专业文档（Word / PDF / PPT / Excel）',
         description:
-          '创建 DOCX、PDF、PPTX 或 XLSX 正式文件，自动执行结构与排版质量检查、受控自动修复、R2+D1 版本持久化（保留 7 天），并在 deliver !== false 时自动通过 QQ 发送给用户。',
+          '创建 DOCX、PDF、PPTX 或 XLSX 正式文件。生产环境先返回持久化任务 ID，由后台队列执行生成、结构与排版质检、受控自动修复、R2+D1 版本持久化（保留 7 天），并在 deliver !== false 时通过 Xiaoman Delivery Engine 创建安全下载链接并主动发送到原 QQ 会话。',
         inputSchema: {
           type: 'object',
           required: ['format', 'spec'],
@@ -175,7 +178,7 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
         permission: { level: 1, scopes: ['workspace:read'] },
         sideEffect: 'workspace_write',
-        timeoutMs: 12_000,
+        timeoutMs: 5_000,
       },
       execute: async (context) => {
         try {
@@ -189,6 +192,33 @@ export function createArtifactTools(options: CreateArtifactToolsOptions): Regist
           const filename = typeof raw['filename'] === 'string' ? raw['filename'].trim() : undefined
           const deliver = raw['deliver'] !== false
           const caption = typeof raw['caption'] === 'string' ? raw['caption'].trim() : undefined
+
+          // 生产环境将重型生成任务持久化入队，避免 DOCX/PDF 渲染占用模型工具调用窗口。
+          // 测试替身未注入 enqueueJob 时仍走同步路径，保持既有单元测试契约。
+          if (options.enqueueJob) {
+            const jobId = await options.enqueueJob({
+              userId: context.actorId,
+              conversationId: context.conversationId,
+              scene: context.scene,
+              targetId: context.targetId,
+              runId: context.runId,
+              format: formatRaw,
+              ...(filename ? { filename } : {}),
+              spec,
+              deliver,
+              ...(caption ? { caption } : {}),
+            })
+            return {
+              status: 'success',
+              output: {
+                jobId,
+                status: 'queued',
+                format: formatRaw,
+                filename: filename ?? `artifact.${formatRaw}`,
+                message: '文件任务已进入持久化队列。后台将生成、校验、保存并尝试交付到当前 QQ 会话；完成后会主动发送结果。',
+              },
+            }
+          }
 
           const service = await options.getService()
           const actor = toArtifactActor(context, options.botAdmins)
