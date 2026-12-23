@@ -16,15 +16,6 @@
   "conflicts": [],
   "commands": [
     {
-      "name": "admin",
-      "aliases": [
-        "管理",
-        "师尊管理"
-      ],
-      "description": "师尊专属全局管理入口（仅 Bot Admin 私聊）",
-      "usage": "/admin [memory|persona|tasks|tools]"
-    },
-    {
       "name": "ask",
       "description": "问 Agent 一个问题",
       "usage": "/ask <问题>"
@@ -64,6 +55,14 @@
         "菜单"
       ],
       "description": "列出所有可用命令"
+    },
+    {
+      "name": "file",
+      "aliases": [
+        "文件"
+      ],
+      "description": "文件中心：创建、编辑、转换、交付及查询文件任务",
+      "usage": "/file [create|edit|convert|export|list|status] [任务描述或 Job ID]"
     },
     {
       "name": "schedule",

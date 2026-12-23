@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main, feat/xiaoman-harness]
+    branches: [main, feat/xiaoman-harness, 'feat/**']
     tags: ['v*']
   pull_request:
 
@@ -43,7 +44,7 @@ jobs:
       - name: 构建 SDK 与 plugin-cli
         working-directory: QFlareBot
         run: |
-          pnpm install --frozen-lockfile --filter '@qqbot/plugin-cli...'
+          pnpm install --frozen-lockfile --filter '@qqbot/plugin-cli...' --filter '@xiaoman/delivery-engine...'
           pnpm --filter '@qqbot/plugin-cli...' build
 
       # tag 必须与 package.json 的 version 一致
@@ -87,6 +88,8 @@ jobs:
             };
             if (stable(built) !== stable(declared)) {
               console.error('manifest.json（声明清单）与 dist/manifest.json 不一致：');
+              console.error('BUILT_MANIFEST_JSON=' + JSON.stringify(built));
+              console.error('DECLARED_MANIFEST_JSON=' + JSON.stringify(declared));
               console.error('请运行 npm run sync 后提交新的 manifest.json');
               process.exit(1);
             }

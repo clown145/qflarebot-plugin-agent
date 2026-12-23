@@ -1485,9 +1485,6 @@ export async function processOneArtifactAsyncJob(
       200,
       deliveryConfig,
     )
-    if (job.deliver && !engine.delivery.hasDeliveryEngine()) {
-      throw new Error('Delivery Engine 未配置或不可用：请在 artifact.export 工具配置 deliveryEngineUrl 与 deliveryApiKey')
-    }
 
     const actor = {
       userId: job.user_id,
@@ -1527,6 +1524,26 @@ export async function processOneArtifactAsyncJob(
       actor,
       artifactId,
       ...(job.caption ? { caption: job.caption } : {}),
+      // Default delivery is QQ-native file upload. An external Delivery Engine is
+      // optional and is selected only when explicitly configured.
+      sendMedia: async (item: import('../tools/types.js').OutboundMedia) => {
+        const payload = item.type === 'image'
+          ? {
+              ...(item.caption ? { text: item.caption } : {}),
+              image: { ...(item.url ? { url: item.url } : {}), ...(item.base64 ? { base64: item.base64 } : {}) },
+            }
+          : {
+              ...(item.caption ? { text: item.caption } : {}),
+              media: {
+                type: item.type,
+                ...(item.url ? { url: item.url } : {}),
+                ...(item.base64 ? { base64: item.base64 } : {}),
+                ...(item.filename ? { filename: item.filename } : {}),
+              },
+            }
+        const result = await ctx.api.sendMessage(target, payload)
+        return result.ok
+      },
       sendText: async (message) => {
         const result = await ctx.api.sendMessage(target, message)
         return result.ok

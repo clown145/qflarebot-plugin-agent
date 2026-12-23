@@ -73,7 +73,7 @@ export async function claimArtifactJob(db: PluginDB, now = Date.now()): Promise<
        (status = 'pending' AND next_attempt_at <= ?) OR
        (status = 'processing' AND lease_until IS NOT NULL AND lease_until <= ?)
      )
-     ORDER BY created_at ASC LIMIT 1`,
+     ORDER BY created_at ASC, id ASC LIMIT 1`,
     MAX_ATTEMPTS, now, now,
   )
   if (!candidate) return null

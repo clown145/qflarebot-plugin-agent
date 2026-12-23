@@ -101,16 +101,16 @@ describe('artifact async job queue', () => {
     if (!first) throw new Error('expected first claim')
     await failArtifactJob(database, first, 'attempt one failed')
 
-    const second = await claimArtifactJob(database, start + 10_001)
+    const second = await claimArtifactJob(database, Date.now() + 10_001)
     if (!second) throw new Error('expected second claim')
     await failArtifactJob(database, second, 'attempt two failed')
 
-    const third = await claimArtifactJob(database, start + 30_002)
+    const third = await claimArtifactJob(database, Date.now() + 20_001)
     if (!third) throw new Error('expected third claim')
     expect(third.attempts).toBe(3)
 
     // Simulate Worker termination: no failArtifactJob call, only lease expiry.
-    expect(await claimArtifactJob(database, start + 150_003)).toBeNull()
+    expect(await claimArtifactJob(database, Date.now() + 150_001)).toBeNull()
     const row = await database.first<{ status: string; attempts: number; lease_until: number | null; error_message: string }>(
       'SELECT status, attempts, lease_until, error_message FROM {artifact_async_jobs} WHERE id=?',
       id,
@@ -130,6 +130,7 @@ describe('artifact async job queue', () => {
       targetId: 'user-3',
       runId: 'run-3',
       format: 'docx',
+      deliver: false,
       spec: { title: 'Retry', blocks: [{ type: 'paragraph', text: 'Retry me' }] },
     })
     const claimed = await claimArtifactJob(database)

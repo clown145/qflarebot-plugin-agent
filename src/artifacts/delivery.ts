@@ -377,6 +377,8 @@ export class ArtifactDelivery {
     const verRecord = await this.service.metadataStore.getVersion(
       loaded.artifact.id,
       loaded.version,
+      input.actor.userId,
+      input.actor.isBotAdmin,
     )
     const sha256 = verRecord?.checksum ?? loaded.artifact.checksum
     const sourceChannel =
@@ -400,7 +402,7 @@ export class ArtifactDelivery {
       ...(input.maxDownloads !== undefined ? { maxDownloads: input.maxDownloads } : {}),
     })
 
-    await this.saveRemoteMapping(loaded.artifact, receipt.deliveryFileId, receipt.shareId)
+    await this.saveRemoteMapping(input.actor, loaded.artifact, receipt.deliveryFileId, receipt.shareId)
     return receipt
   }
 
@@ -455,7 +457,7 @@ export class ArtifactDelivery {
       ...(input.revokeExisting !== undefined ? { revokeExisting: input.revokeExisting } : {}),
     })
 
-    await this.saveRemoteMapping(detail.artifact, mappedFileId, share.shareId)
+    await this.saveRemoteMapping(input.actor, detail.artifact, mappedFileId, share.shareId)
     return {
       deliveryFileId: mappedFileId,
       shareId: share.shareId,
@@ -545,6 +547,8 @@ export class ArtifactDelivery {
       const verRecord = await this.service.metadataStore.getVersion(
         params.artifact.id,
         params.version,
+        params.actor.userId,
+        params.actor.isBotAdmin,
       )
       const sha256 = verRecord?.checksum ?? params.artifact.checksum
       const sourceChannel =
@@ -566,7 +570,7 @@ export class ArtifactDelivery {
         sourceChannel,
       })
 
-      await this.saveRemoteMapping(params.artifact, receipt.deliveryFileId, receipt.shareId)
+      await this.saveRemoteMapping(params.actor, params.artifact, receipt.deliveryFileId, receipt.shareId)
 
       const cardText = formatQQDeliveryLinkCard(receipt, params.caption)
       const sent = await withDeliveryTimeout(params.sendText(cardText), this.timeoutMs)
@@ -644,12 +648,13 @@ export class ArtifactDelivery {
   }
 
   private async saveRemoteMapping(
+    actor: ArtifactActor,
     artifact: ArtifactRecord,
     deliveryFileId: string,
     shareId: string,
   ): Promise<void> {
     await this.service.metadataStore
-      .updateArtifact(artifact.id, {
+      .updateArtifactMetadata(artifact.id, actor.userId, actor.isBotAdmin, {
         metadata: {
           ...artifact.metadata,
           deliveryFileId,
