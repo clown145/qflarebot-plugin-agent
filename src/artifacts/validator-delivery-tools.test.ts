@@ -554,7 +554,7 @@ describe('Phase 4 & 5 — ArtifactValidator、ArtifactDelivery、10 项 artifact
             }
           }
           return {
-            text: '课程报告《机器学习课程报告.docx》已为您生成并发送！',
+            text: '课程报告《机器学习课程报告.docx》已进入后台生成与交付队列。',
             alias: 'chat',
             provider: 'test',
             model: 'test',
@@ -625,12 +625,16 @@ describe('Phase 4 & 5 — ArtifactValidator、ArtifactDelivery、10 项 artifact
       const firstRunDump = JSON.stringify(capturedFirstMessages)
       expect(firstRunDump).toContain('[academic-writer]')
       expect(firstRunDump).toContain('[docx]')
-      // QQ 文件交付成功拿到真实 PKZIP Base64，而 DO 检查点中绝无大体积 Base64 膨胀
-      expect(deliveredFiles).toHaveLength(1)
-      expect(deliveredFiles[0]?.filename).toBe('机器学习课程报告.docx')
-      expect(deliveredFiles[0]?.base64?.startsWith('UEsDB')).toBe(true) // PK\x03\x04 Base64 前缀
+      // 生产 Agent 通过持久化队列异步生成文件；这里验证任务入队与检查点不携带二进制。
+      const queuedJob = await pluginCtx.db.first<{ filename: string; format: string; status: string }>(
+        'SELECT filename, format, status FROM {artifact_async_jobs} WHERE user_id = ? AND user_conversation = ? ORDER BY created_at DESC LIMIT 1',
+        'u_student',
+        'group:g_course',
+      )
+      expect(queuedJob).toEqual({ filename: '机器学习课程报告.docx', format: 'docx', status: 'pending' })
+      expect(deliveredFiles).toHaveLength(0)
       expect(JSON.stringify(savedCheckpoints)).not.toContain('UEsDB')
-      expect(textReplies[0]).toContain('机器学习课程报告.docx')
+      expect(textReplies[0]).toContain('后台生成与交付队列')
     } finally {
       store.close()
     }
