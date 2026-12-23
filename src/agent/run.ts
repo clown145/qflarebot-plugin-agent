@@ -1503,7 +1503,7 @@ export async function processOneArtifactAsyncJob(
       const created = await engine.service.create(actor, {
         format: job.format,
         ...(job.filename ? { filename: job.filename } : {}),
-        spec: parseArtifactJobSpec(job),
+        spec: parseArtifactJobSpec(job) as never,
       })
       artifactId = created.artifact.id
       await setArtifactJobArtifact(ctx.db, job.id, artifactId)
